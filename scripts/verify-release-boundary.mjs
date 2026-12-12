@@ -19,7 +19,7 @@ function inspect(directory, prefix) {
 inspect('dist', 'dist/');
 assertNodeServerSources(JSON.parse(readFileSync('dist/server.cjs.map', 'utf8')));
 const ci = readFileSync('.github/workflows/ci.yml', 'utf8');
-assert.match(ci, /java-backend:\s+if: github\.event_name == 'workflow_dispatch' && inputs\.verify_java/);
+assert.match(ci, /java-backend:\s+if: \(github\.event_name == 'workflow_dispatch' && inputs\.verify_java\) \|\| \(github\.event_name == 'push' && github\.ref == 'refs\/heads\/wonker\/b10-java-release-ci'\)\r?\n/);
 const config = JSON.parse(readFileSync('tsconfig.json', 'utf8'));
 assert.ok(config.exclude.includes('backend'));
 const processConfig = createRequire(import.meta.url)('../ecosystem.config.cjs');
