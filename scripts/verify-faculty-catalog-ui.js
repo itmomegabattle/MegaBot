@@ -46,7 +46,11 @@ async page => {
     for (const dark of [false, true]) {
       await page.evaluate(dark => document.documentElement.classList.toggle('dark-theme', dark), dark);
       await card.scrollIntoViewIfNeeded();
-      if (await card.evaluate(element => element.scrollWidth > element.clientWidth + 1)) throw new Error('Catalog card overflow');
+      const bounds = await card.evaluate(async element => {
+        await document.fonts.ready;
+        return { viewport: innerWidth, content: element.scrollWidth, available: element.clientWidth };
+      });
+      if (bounds.viewport !== width || bounds.content > bounds.available + 1) throw new Error(`Catalog card overflow at ${width}px: ${JSON.stringify(bounds)}`);
       await card.screenshot({ path: `output/playwright/catalog-${width}-${dark ? 'dark' : 'light'}.png`, animations: 'disabled' });
     }
   }
@@ -66,7 +70,11 @@ async page => {
     await page.setViewportSize({ width, height: 900 });
     for (const dark of [false, true]) {
       await page.evaluate(dark => document.documentElement.classList.toggle('dark-theme', dark), dark);
-      if (await editor.evaluate(element => element.scrollWidth > element.clientWidth + 1)) throw new Error('Faculty editor overflow');
+      const bounds = await editor.evaluate(async element => {
+        await document.fonts.ready;
+        return { viewport: innerWidth, content: element.scrollWidth, available: element.clientWidth };
+      });
+      if (bounds.viewport !== width || bounds.content > bounds.available + 1) throw new Error(`Faculty editor overflow at ${width}px: ${JSON.stringify(bounds)}`);
       await editor.screenshot({ path: `output/playwright/faculty-editor-${width}-${dark ? 'dark' : 'light'}.png`, animations: 'disabled' });
     }
   }

@@ -46,7 +46,11 @@ async page => {
     await page.setViewportSize({ width, height: 1600 });
     for (const dark of [false, true]) {
       await page.evaluate(dark => document.documentElement.classList.toggle('dark-theme', dark), dark);
-      if (await panel.evaluate(element => element.scrollWidth > element.clientWidth + 1)) throw new Error('Admin access queue overflow');
+      const bounds = await panel.evaluate(async element => {
+        await document.fonts.ready;
+        return { viewport: innerWidth, content: element.scrollWidth, available: element.clientWidth };
+      });
+      if (bounds.viewport !== width || bounds.content > bounds.available + 1) throw new Error(`Admin access queue overflow at ${width}px: ${JSON.stringify(bounds)}`);
       await cardA.screenshot({ path: `output/playwright/access-queue-${width}-${dark}.png`, animations: 'disabled' });
     }
     if (width === 320) {
