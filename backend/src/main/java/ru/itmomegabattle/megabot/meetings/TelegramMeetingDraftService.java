@@ -177,12 +177,27 @@ public class TelegramMeetingDraftService {
         return new Panel(draft.id(),draft.revision(),text,markup);
     }
 
+    public boolean inputAllowed(String bot, long chat, String text, JsonNode message, boolean audienceChoice) {
+        if (text == null || text.strip().startsWith("/")) return false;
+        try {
+            var draft = open(bot, chat);
+            return (audienceChoice ? "choose_type".equals(draft.step()) : isTextStep(draft.step()))
+                    && consumedOffer(bot, chat, draft, message) != null;
+        } catch (ApiException unavailable) {
+            return false;
+        }
+    }
+
+    private static boolean isTextStep(String step) {
+        return List.of("pick_competency", "confirm_competency", "topic", "description", "date", "time").contains(step);
+    }
+
     /** Null means unsupported, not a global fallback for arbitrary private text. */
     public Panel consumeTextPanel(String bot,long chat,String text,JsonNode message) {
         if(text==null || text.strip().startsWith("/"))return null;
         Draft draft;
         try { draft=open(bot,chat); }catch(ApiException unavailable) {return null;}
-        if(!List.of("pick_competency","confirm_competency","topic","description","date","time").contains(draft.step()))return null;
+        if(!isTextStep(draft.step()))return null;
         var offer=consumedOffer(bot,chat,draft,message);
         if(offer==null)return refusalPanel();
         if("time".equals(draft.step())) {

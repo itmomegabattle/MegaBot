@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { nodeReleaseFile, assertNodeServerSources } from './node-release-boundary.mjs';
 
 for (const name of ['dist/server.cjs', 'dist/server.cjs.map', 'dist/index.html', 'dist/assets/index-abc.js', 'dist/fonts/Raleway-VariableFont_wght.woff2']) assert.ok(nodeReleaseFile(name));
@@ -21,4 +22,6 @@ const ci = readFileSync('.github/workflows/ci.yml', 'utf8');
 assert.match(ci, /java-backend:\s+if: github\.event_name == 'workflow_dispatch' && inputs\.verify_java/);
 const config = JSON.parse(readFileSync('tsconfig.json', 'utf8'));
 assert.ok(config.exclude.includes('backend'));
+const processConfig = createRequire(import.meta.url)('../ecosystem.config.cjs');
+assert.equal(processConfig.apps.find(app => app.name === 'megabot').max_memory_restart, '900M', 'Candidate must retain the owner-authorized recovery limit; never reintroduce the 500M restart loop');
 console.log('Node release boundary passed: built files and server sources, deferred Java CI, negative artifact/source fixtures.');

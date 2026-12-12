@@ -75,5 +75,21 @@ try {
   removeUserFormDrafts(storage, 'alice');
   assert.equal(readFormDraft(storage, 'alice', 'broadcast-request'), null, 'logout removes retry intent');
   assert.equal(readFormDraft(storage, 'alice', 'broadcast-action', path), null, 'logout removes action intent');
+  for (const status of [200, 409]) {
+    let current = true;
+    let reply!: (response: Response) => void;
+    globalThis.fetch = () => new Promise<Response>(resolve => { reply = resolve; });
+    const pending = broadcastAction(storage, 'alice', cancelPath, { expectedVersion: 8 }, () => current);
+    current = false;
+    writeFormDraft(storage, { userId: 'alice', kind: 'broadcast-action', entityId: cancelPath, context: '', payload: { key: 'NEW SESSION INTENT', body: { expectedVersion: 9 } } });
+    reply(new Response(JSON.stringify({ id: 'b', version: 9 }), { status, headers: { 'Content-Type': 'application/json' } }));
+    if (status === 200) await pending; else await assert.rejects(pending);
+    assert.equal(readFormDraft<any>(storage, 'alice', 'broadcast-action', cancelPath)?.payload.key, 'NEW SESSION INTENT', 'old success/conflict cannot delete new same-actor intent');
+    removeFormDraft(storage, 'alice', 'broadcast-action', cancelPath);
+  }
+  let staleCalls = 0;
+  globalThis.fetch = async () => { staleCalls++; return new Response('{}'); };
+  await assert.rejects(broadcastAction(storage, 'alice', cancelPath, { expectedVersion: 9 }, () => false), { name: 'AbortError' });
+  assert.equal(staleCalls, 0, 'old action cannot start a new request');
 } finally { globalThis.fetch = originalFetch; globalThis.setTimeout = originalTimer; }
 console.log('Broadcast client: Moscow time, bounds, persistent retry key, isolation, failures and logout passed.');

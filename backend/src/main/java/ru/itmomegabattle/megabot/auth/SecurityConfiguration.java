@@ -20,14 +20,14 @@ import org.springframework.security.web.access.intercept.AuthorizationFilter;
 class SecurityConfiguration {
 	@Bean
 	@Order(1)
-	SecurityFilterChain telegramWebhookChain(HttpSecurity http) throws Exception {
+	SecurityFilterChain webhookChain(HttpSecurity http) throws Exception {
 		// Exact machine endpoint: cookie/session and browser Origin are not webhook authentication.
-		return http.securityMatcher("/api/v1/telegram/webhook")
+		return http.securityMatcher("/api/v1/telegram/webhook", "/api/integrations/google-sheets/webhook")
 				.csrf(AbstractHttpConfigurer::disable).formLogin(AbstractHttpConfigurer::disable)
 				.httpBasic(AbstractHttpConfigurer::disable).logout(AbstractHttpConfigurer::disable)
 				.requestCache(cache->cache.disable())
 				.sessionManagement(session->session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
-				.authorizeHttpRequests(access->access.requestMatchers(HttpMethod.POST,"/api/v1/telegram/webhook").permitAll().anyRequest().denyAll())
+				.authorizeHttpRequests(access->access.requestMatchers(HttpMethod.POST,"/api/v1/telegram/webhook", "/api/integrations/google-sheets/webhook").permitAll().anyRequest().denyAll())
 				.build();
 	}
 

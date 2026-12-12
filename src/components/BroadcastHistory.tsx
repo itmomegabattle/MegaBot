@@ -118,7 +118,7 @@ export default function BroadcastHistory({ revision, userId, users }: { revision
     setAction({ id: item.id, busy: true, error: '', success: '' });
     const path = `/api/v1/broadcasts/${encodeURIComponent(item.id)}/${scheduledAt ? 'reschedule' : delivery ? `deliveries/${encodeURIComponent(delivery.id)}/retry` : 'cancel'}`;
     try {
-      await broadcastAction(sessionStorage, userId, path, { expectedVersion: expectedVersion!, ...(scheduledAt ? { scheduledAt } : delivery ? { acknowledgeDuplicateRisk: true as const } : {}) });
+      await broadcastAction(sessionStorage, userId, path, { expectedVersion: expectedVersion!, ...(scheduledAt ? { scheduledAt } : delivery ? { acknowledgeDuplicateRisk: true as const } : {}) }, current);
       if (!current()) return;
       detailGeneration.current++;
       setSelected(''); setDeliveries([]); setJournalVersion(null);

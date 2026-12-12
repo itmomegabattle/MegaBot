@@ -41,7 +41,7 @@ class TelegramMeetingCallbackHandler {
 	void handle(TelegramInboxQueue.Lease lease) {
 		var update=json.readTree(lease.payload());var callback=update.path("callback_query");
 		if(!supported(update))throw new TelegramSlotCallbackHandler.InvalidCallback();
-		TelegramSlotCallbackHandler.requirePrivateSource(lease,callback);
+		TelegramSlotCallbackHandler.requirePrivateSource(lease.botId(),lease.chatKey(),callback);
 		long chat=callback.path("message").path("chat").path("id").longValue();
 		long message=callback.path("message").path("message_id").longValue();
 		boolean legacy=legacy(update);

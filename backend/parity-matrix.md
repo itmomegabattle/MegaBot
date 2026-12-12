@@ -1,5 +1,19 @@
 # HTTP parity baseline
 
+## Расхождения перед Java-релизом · сверка 03.12.2026
+
+Статусы ниже получены из маршрутов, контроллеров и текущего React-клиента. Исполняемая приёмка требует явно заданного Java URL.
+
+| Поток и доступ | Обнаруженное расхождение | Работа и проверка |
+|---|---|---|
+| Каталог и регистрация · кандидат и администратор МФ | Node отдаёт `GET /api/faculty/catalog`, `GET /api/faculty/registration` и обслуживает очередь `/api/mf/registrations`. Java FacultyProfileController покрывает чтение профиля действующего участника. | B-08/B-03: перенести отправку заявки из Telegram, её статус и решение администратора единым сценарием. Взять сценарии verify-faculty-registration и verify-faculty-registration-bot, проверить отказ постороннему и повтор решения. |
+| Профиль, роли и смена доступа · владелец профиля и администратор МФ | В Java нет совместимых маршрутов изменения профиля, `/api/*/access-changes` и `/api/mf/roles`. CatalogController имеет отдельный API управления членством. | B-03/B-08: использовать существующие Java проверки членства и сохранить текущие очереди и правила переходов. Взять verify-faculty-access-queue, verify-faculty-profile и verify-faculty-catalog. |
+| Задачи факультетов · исполнитель, координатор, администратор | Java покрывает legacy создание/обновление и список задач. Действующий клиент также использует детали, workflow, обсуждения, календарь и работу с пакетами через `/api/faculty/tasks/*` и `/api/mf/`. | B-08, B-06 только при доказанной регрессии: пройти назначение, выполнение и ревью через UI; проверить разграничение доступа. Использовать текущие verify-faculty-task-* сценарии. |
+| Встречи · приглашённый и организатор | React переключает редактирование, отмену и RSVP на Java, но подбор времени по-прежнему вызывает `POST /api/meeting/suggest`. | B-05: подключить существующий POST /api/v1/availability/suggestions. Legacy отправляет индекс недели, индексы дней и часы, Java принимает дату начала недели, даты и минуты. Сверить правила ранжирования и преобразовать ответ для карточек подбора. Проверить подбор → создание → RSVP в одном сеансе с Java URL. |
+| Журнал доставки · администратор | Node обслуживает общий журнал и повтор через /api/notification-deliveries. Java предоставляет отдельную диагностику и журнал конкретной рассылки. | B-07: сверить охват типов и статусов, подключить административный UI. Проверить отказ обычному участнику и повтор только допустимой доставки. |
+| Google Sheets · интеграция | Node отдаёт /api/integrations/google-sheets/availability для действующей интеграции. | B-08: подтвердить потребителя и совместимость Java по методу, схеме и авторизации перед переключением. Проверить на тестовой таблице. |
+
+
 Дополнение Back от18.10.2026: context-sensitive «Назад» для open meeting draft, включая entry exit, требует consumed SENT prompt; separate unguarded cancel удалён. Terminal cancelled/back требует explicit exit marker, current canonical source и обычные owner/profile/TTL gates. Повтор/старый source не двигает draft; Menu/new-dialog отменяют pending terminal reply. Focused84+targeted2/full655,0 failures/errors/skipped, XML/JAR проверены. Подблок100%; B-08 остаётся оценочно86%,44/67 (65.7%). [Границы](telegram-text-causality.md): no-open/expired global fallback и независимый global navigation ordering не закрыты; остальные Telegram/Google/native gates открыты, production выключен.
 
 Дополнение B-08 от18.10.2026: private meeting choices/free text привязаны к явно указанной committed SENT подсказке; consumed source сохраняется в panel/outbox и проверяется planner/start/pre-HTTP. Missing/foreign/stale/unknown/unsupported context не меняет draft/domain; identical same-revision redraw сохраняет допустимость неизменённого поля. Focused79/full648 без failures/errors/skipped, actual JVM recovery, XML/JAR проверены. Подблок100%, B-08 оценочно86%, общий44/67 (65.7%). [Контракт/границы](telegram-text-causality.md). Global navigation ordering, прочие dialogs, Google/native acceptance остаются открыты, production выключен; B-09 concurrency/seal/apply этими тестами не закрыты.
@@ -78,6 +92,16 @@
 Task-domain acceptance B-06 закрыт 01.10.2026: [b06-acceptance.md](b06-acceptance.md), полный PostgreSQL verify — 118 tests, 0 failures/errors/skipped. Task строки выше означают проверенный Java backend, не переключённый production. Реальные delivery/callback/integration gates ниже относятся к B-07/B-08, не заменяются доменными тестами B-06. Production frontend switch остаётся B-09/B-10.
 
 - Telegram: `/start`, личные меню, слоты, встречи, задачи, faculty flows, group commands, callbacks, старые кнопки, restart и два топика.
+
+#### Telegram-группы · оставшийся перенос B-08
+
+| Поток Node | Что перенести и проверить |
+|---|---|
+| /meeting, /deadlines, /slots, /birthdays, /help | Один обработчик групповых запросов. До Kafka сверить активного зарегистрированного отправителя, bot ID, группу и топик с разрешённым контекстом. Ответить в исходный топик через outbox. Проверка с двумя топиками и отклонением чужой группы. |
+| /all, команды компетенций, /checkin, /cancel | Сохранить стадии ввода и отмены, область (группа, топик, участник), срок жизни, вычисление аудитории и повторную проверку перед отправкой. Проверка параллельных диалогов в двух топиках и одного результата при повторе update. |
+| /bindteamchat, /bindimportant | Сохранить админские права и явную привязку текущего чата или топика. Приёмка на синтетических chat ID с отказом для организатора. |
+
+Java TelegramReplyPlanner сейчас принимает только положительный chat ID и выпускает ответы без thread ID. Для групп нужен маршрут доставки с явным отрицательным chat ID, проверкой привязки и сохранением thread ID до отправки. Проверка доступа на webhook и в consumer должна использовать тот же контекст, что и планирование доставки.
 - Уведомления: встреча, RSVP, задача, рассылка, слоты и birthday — для каждого фиксируются audience snapshot, dedupe key, target/thread, retry/unknown и текст.
 - Интеграции: Calendar и Sheets выполняются jobs после commit; fake-режим не считается живой проверкой.
 - Конкурентность: positive, permission-negative и race/replay тесты обязательны до смены статуса строки на `passed`.

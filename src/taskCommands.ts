@@ -1,9 +1,10 @@
 import type { Task } from './types.js';
-import { releaseTaskAssignee, type ReleaseTaskAssigneeResult } from './taskAssignment.js';
+import { assertLegacyTaskCommand, releaseTaskAssignee, TaskCommandError, type ReleaseTaskAssigneeResult } from './taskAssignment.js';
+export { assertLegacyTaskCommand, TaskCommandError } from './taskAssignment.js';
 
-export class TaskCommandError extends Error {
-  constructor(public code: 'cancelled' | 'completed' | 'not_assigned', message: string) {
-    super(message);
+export function assertLegacyTaskArchive(tasks: Task[]) {
+  if (tasks.some(task => task.facultyWorkflow !== undefined)) {
+    throw new TaskCommandError('review_required', 'История факультетских задач сохраняется. Этот способ очистки для них недоступен.');
   }
 }
 
@@ -18,6 +19,7 @@ export function completeTaskCommand(
   userId: string,
   options: { timeSpentMinutes?: number; completionComment?: string; now?: Date } = {},
 ) {
+  assertLegacyTaskCommand(task);
   if (task.status === 'cancelled') throw new TaskCommandError('cancelled', 'Задача отменена');
   if (task.status === 'completed') throw new TaskCommandError('completed', 'Задача уже завершена');
   if (!(task.assignedTo || []).includes(userId)) throw new TaskCommandError('not_assigned', 'Вы больше не назначены на эту задачу');

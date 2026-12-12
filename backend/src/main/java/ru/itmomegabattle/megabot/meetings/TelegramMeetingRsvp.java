@@ -82,6 +82,12 @@ public class TelegramMeetingRsvp {
 		return new Reply(answer,json.readTree(source.get().payload()).path("text").asText(),source.get().actor(),source.get().profileVersion(),target,response);
 	}
 
+	@Transactional(readOnly = true)
+	public boolean callbackAllowed(String bot, long chat, long message, String data) {
+		var target = target(data);
+		return target != null && confirmed(bot, chat, message, target).filter(this::canonical).isPresent();
+	}
+
 	private java.util.Optional<Source> confirmed(String bot,long chat,long message,String target) {
 		return jdbc.sql(SOURCE+" and t.id=:target and t.chat_id=:chat and d.status='sent' and d.telegram_message_id=:message and exists(select 1 from chat_bindings b where b.bot_id=:bot and b.chat_id=:chat and b.type='private')")
 				.param("bot",bot).param("target",target).param("chat",chat).param("message",message)

@@ -20,7 +20,7 @@ import ru.itmomegabattle.megabot.common.ApiException;
 @Testcontainers(disabledWithoutDocker=true)
 class TelegramInboxIntegrationTests {
 	@Autowired TelegramInbox inbox;@Autowired JdbcTemplate jdbc;@Autowired PlatformTransactionManager transactions;
-	@BeforeEach void clear() { jdbc.execute("truncate telegram_inbox"); }
+	@BeforeEach void clear() { jdbc.execute("truncate telegram_inbox cascade"); }
 	byte[] bytes(String value) { return value.getBytes(StandardCharsets.UTF_8); }
 	byte[] message(long id) { return bytes("{\"update_id\":"+id+",\"message\":{\"chat\":{\"id\":5101},\"text\":\"/start\"}}"); }
 	long count() { return jdbc.queryForObject("select count(*) from telegram_inbox",Long.class); }

@@ -151,3 +151,67 @@ the two subsequent concurrency tests; those are covered by the17-test run.
 Archive-reconciliation subblock accepted100%; B-09 remains open, estimated63%,
 overall44/67(65.7%). Trusted preflight evidence, normalized staging/validation,
 permanent seal/atomic apply and frontend parity are still required.
+
+## Permanent archive seal (2026-11-18)
+
+V043 leaves existing archives open until a successful reconciliation. Exact
+reconciliation seals the source in the same transaction as the ledger update.
+PostgreSQL then rejects additional fragments and reopening the archive. The
+source row lock serializes inserts with reconciliation. Reconciliation requires
+READ COMMITTED so its comparison sees inserts committed before it took the lock.
+A rollback also rolls back the seal. Identical source retries reuse the existing
+archive. The ledger remains started after a match.
+
+Fresh PostgreSQL 17.11 applied all 43 migrations. All 19 staging integration
+tests and the migration resource inventory passed, with no skips. Approval,
+normalized staging and atomic import remain open.
+
+## Node preflight evidence
+
+The internal staging service can rerun the existing Node dry-run against a
+local snapshot file for a sealed, started archive. The caller supplies a
+trusted project checkout with Node and its installed dependencies. Java checks
+the report format, revision, source kind and both checksums against the locked
+archive and ledger, then stores the result in `migration_runs.statistics`.
+The run remains started. The checksum check confirms byte identity. Ready
+export provenance still needs independent confirmation. The existing
+`npm run db:sheets:backup` command requires a ready Sheets snapshot and emits
+revision and state digest alongside the backup path.
+
+Cross-runtime verification from `backend` with JDK 21, Docker and Node on PATH:
+
+```powershell
+.\mvnw.cmd '-Dtest=LegacySnapshotStagingIntegrationTests,MigrationResourceInventoryTests' '-Dmegabot.test.node-preflight=true' test
+```
+
+The isolated run on 2026-11-18 applied all 43 migrations and passed 21 tests
+without failures or skips. The cross-runtime test exercises an unsealed
+archive, a different file with the same state checksum, and exact replay.
+
+## Task deadline normalization
+
+The internal staging service derives deadline candidates from the sealed
+task fragments after Node preflight. Each candidate retains the source ID
+and the original deadline text and uses 23:59:59.999 Europe/Moscow. If the
+historical zone offset conflicts with the source's fixed +03:00 clock, the
+service records a review reject under the migration run lock. Repeated
+normalization leaves one reject per source task and reason. Invalid or
+incomplete dates fail source admission. At this stage the deadline
+candidates are returned to the caller without writing to the target tables.
+
+The focused PostgreSQL and Node run passed 22 tests without failures or skips.
+It verified the exact millisecond, source text retention, one reject after two
+passes, and zero task or outbox writes.
+
+## Target catalogs
+
+Catalog insertion joins an existing transaction and locks the verified archive.
+Faculties retain legacy IDs. Competency IDs are derived from scope and the
+SHA-256 of the exact source name, so identical names in different scopes
+retain distinct identities. Existing target rows are protected by PostgreSQL
+uniqueness constraints. This step is intended for the full atomic import.
+
+The focused PostgreSQL and Node run passed 22 tests without failures or skips.
+The catalog scenario checked stable IDs across retries after rollback, and
+verified that a conflict in competencies rolls back the preceding faculty
+insert and preserves the existing row. The outbox stayed empty.

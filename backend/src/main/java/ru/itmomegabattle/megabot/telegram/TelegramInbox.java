@@ -23,6 +23,17 @@ public class TelegramInbox {
 	/** Return only after its own COMMIT. False means already durable, not already processed. */
 	@Transactional(propagation=Propagation.REQUIRES_NEW,timeout=5)
 	public boolean accept(String botId,byte[] payload) {
+		var update = parseUpdate(json, botId, payload);
+		var id = update.path("update_id");
+		// ponytail: existing unique constraint arbitrates concurrent retries; keep the first payload/state.
+		return jdbc.sql("""
+				insert into telegram_inbox(id,bot_id,update_id,chat_key,payload,status)
+				values (:id,:bot,:update,:chat,cast(:payload as jsonb),'received')
+				on conflict (bot_id,update_id) do nothing
+				""").param("id","inbox_"+UUID.randomUUID()).param("bot",botId).param("update",id.longValue())
+				.param("chat",chatKey(botId,update)).param("payload",json.writeValueAsString(update)).update()==1;
+	}
+	static JsonNode parseUpdate(ObjectMapper json, String botId, byte[] payload) {
 		if(botId==null || !botId.matches("[1-9][0-9]{0,19}")) throw new IllegalArgumentException("Invalid configured bot ID");
 		if(payload==null || payload.length==0) throw invalid();
 		if(payload.length>MAX_UPDATE_BYTES)
@@ -33,14 +44,9 @@ public class TelegramInbox {
 		if(update==null || !update.isObject()) throw invalid();
 		var id=update.path("update_id");
 		if(!id.isIntegralNumber() || !id.canConvertToLong() || id.longValue()<0) throw invalid();
-		// ponytail: existing unique constraint arbitrates concurrent retries; keep the first payload/state.
-		return jdbc.sql("""
-				insert into telegram_inbox(id,bot_id,update_id,chat_key,payload,status)
-				values (:id,:bot,:update,:chat,cast(:payload as jsonb),'received')
-				on conflict (bot_id,update_id) do nothing
-				""").param("id","inbox_"+UUID.randomUUID()).param("bot",botId).param("update",id.longValue())
-				.param("chat",chatKey(botId,update)).param("payload",json.writeValueAsString(update)).update()==1;
+		return update;
 	}
+
 	static String chatKey(String botId,JsonNode update) {
 		for(var field:update.properties()) {
 			var value=field.getValue();

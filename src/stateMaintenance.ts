@@ -1,5 +1,9 @@
+import { validateFacultyModule, validateFacultyTaskBatchLinks } from './facultyModule.js';
+import { validateFacultyTaskWorkflow, validateFacultyTaskWorkflows } from './facultyTaskWorkflow.js';
+import { isKnownUserRole } from './userAccess.js';
 import { normalizeMeetingKind } from './meetingKind.js';
 import { normalizedMeetingRsvps } from './meetingRsvp.js';
+import { assertLegacyTaskArchive } from './taskCommands.js';
 import type { Availability, SimulationState, Task, User } from './types.js';
 import { alignAvailabilityToWeek, currentAvailabilityWeekStart, filterSlotsByAvailabilityConfig, normalizeAvailabilityConfig } from './availabilityConfig.js';
 import { snapshotMeetingAudienceUserIds } from './audiencePolicy.js';
@@ -48,9 +52,16 @@ export function mergePrimarySheetAvailability(
 }
 
 function cleanUser(user: User): User {
-  const role = ['admin', 'organizer', 'faculty_responsible', 'faculty_helper'].includes(String(user.role)) ? user.role : 'organizer';
+  const validRole = isKnownUserRole(user.role);
+  // Keep malformed legacy records and references, but quarantine rather than grant core access.
+  const role = validRole ? user.role : 'blocked';
   const competencies = [...new Set((user.competencies || []).map(String).filter(Boolean))];
   const primaryCompetency = text(user.primaryCompetency || competencies[0]);
+  const inviteVersion = Number.isSafeInteger(user.telegramInviteVersion) && Number(user.telegramInviteVersion) >= 0 ? user.telegramInviteVersion! : 0;
+  const validInvite = inviteVersion > 0 && /^[a-f0-9]{64}$/.test(user.telegramInviteHash || '')
+    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(user.telegramInviteExpiresAt || '')
+    && Number.isFinite(Date.parse(user.telegramInviteExpiresAt!))
+    && new Date(user.telegramInviteExpiresAt!).toISOString() === user.telegramInviteExpiresAt;
   return {
     id: text(user.id),
     username: text(user.username),
@@ -62,19 +73,23 @@ function cleanUser(user: User): User {
       : undefined,
     birthday: optionalText(user.birthday),
     telegramId: optionalText(user.telegramId),
+    telegramInviteHash: validInvite ? user.telegramInviteHash : undefined,
+    telegramInviteExpiresAt: validInvite ? user.telegramInviteExpiresAt : undefined,
+    telegramInviteVersion: inviteVersion,
     registered: Boolean(user.registered),
     competencies: primaryCompetency && !competencies.includes(primaryCompetency) ? [primaryCompetency, ...competencies] : competencies,
     primaryCompetency,
     facultyId: text(user.facultyId),
     joinedAt: text(user.joinedAt),
     lastSeenAt: text(user.lastSeenAt),
-    active: user.active !== false && !user.deactivatedAt,
+    active: validRole && user.active !== false && !user.deactivatedAt,
     deactivatedAt: optionalText(user.deactivatedAt),
     deactivatedBy: optionalText(user.deactivatedBy),
   };
 }
 
 function cleanTask(task: Task): Task {
+  const facultyWorkflow = validateFacultyTaskWorkflow(task);
   const rawAssignees = Array.isArray(task.assignedTo) ? task.assignedTo : task.assignedTo ? [task.assignedTo] : [];
   const rawCompetencies = Array.isArray(task.competencies) ? task.competencies : task.competency ? [task.competency] : [];
   const assignees = [...new Set(rawAssignees.map(String).filter(Boolean))];
@@ -93,6 +108,7 @@ function cleanTask(task: Task): Task {
   }]));
   return {
     id: text(task.id),
+    ...(facultyWorkflow ? { facultyWorkflow } : {}),
     version: Math.max(1, Math.floor(Number(task.version) || 1)),
     title: text(task.title),
     description: text(task.description),
@@ -124,10 +140,14 @@ function cleanTask(task: Task): Task {
 }
 
 export function sanitizeSimulationState(input: SimulationState, baseWeekStart = currentAvailabilityWeekStart()): SimulationState {
+  validateFacultyTaskWorkflows(input.tasks);
+  const facultyModule = validateFacultyModule(input.settings?.facultyModule);
+  validateFacultyTaskBatchLinks(input);
   const users = (input.users || []).map(cleanUser);
   const availabilityConfig = normalizeAvailabilityConfig(input.settings, baseWeekStart);
   const requestedWeekCount = Number(input.settings?.availabilityWeekCount);
   const cleanSettings: SimulationState['settings'] = {
+    facultyModule,
     teamChatId: optionalText(input.settings?.teamChatId),
     teamImportantThreadId: Number.isInteger(Number(input.settings?.teamImportantThreadId))
       && Number(input.settings?.teamImportantThreadId) > 0
@@ -154,6 +174,7 @@ export function sanitizeSimulationState(input: SimulationState, baseWeekStart = 
       .map((item) => ({
         id: text(item.id), dedupeKey: text(item.dedupeKey), category: text(item.category) || 'notification',
         recipientId: optionalText(item.recipientId), chatId: text(item.chatId), text: text(item.text),
+        richHtml: optionalText(item.richHtml),
         replyMarkup: item.replyMarkup && typeof item.replyMarkup === 'object' && !Array.isArray(item.replyMarkup)
           ? item.replyMarkup : undefined,
         messageThreadId: Number.isInteger(Number(item.messageThreadId)) && Number(item.messageThreadId) > 0
@@ -169,7 +190,10 @@ export function sanitizeSimulationState(input: SimulationState, baseWeekStart = 
         lastErrorCode: optionalText(item.lastErrorCode), lastErrorMessage: optionalText(item.lastErrorMessage),
         telegramMessageId: Number.isInteger(Number(item.telegramMessageId)) ? Number(item.telegramMessageId) : undefined,
         sentAt: optionalText(item.sentAt), updatedAt: text(item.updatedAt) || new Date().toISOString(),
+        telegramDeletedAt: optionalText(item.telegramDeletedAt), telegramDeleteRetryAt: optionalText(item.telegramDeleteRetryAt),
+        telegramDeleteAbandonedAt: optionalText(item.telegramDeleteAbandonedAt), telegramDeleteErrorCode: optionalText(item.telegramDeleteErrorCode),
       })),
+    telegramInboxStoreId: optionalText(input.settings?.telegramInboxStoreId),
     telegramInbox: (input.settings?.telegramInbox || [])
       .filter((item) => item && Number.isSafeInteger(Number(item.updateId)) && Number(item.updateId) >= 0
         && item.payload && typeof item.payload === 'object' && !Array.isArray(item.payload))
@@ -185,6 +209,11 @@ export function sanitizeSimulationState(input: SimulationState, baseWeekStart = 
         lastError: optionalText(item.lastError), processedAt: optionalText(item.processedAt),
         updatedAt: text(item.updatedAt) || new Date().toISOString(),
       })),
+    clickerPlayers: input.settings?.clickerPlayers && typeof input.settings.clickerPlayers === 'object'
+      && !Array.isArray(input.settings.clickerPlayers)
+      ? structuredClone(input.settings.clickerPlayers) : undefined,
+    clickerBoard: Array.isArray(input.settings?.clickerBoard?.rows)
+      ? structuredClone(input.settings.clickerBoard) : undefined,
     timerChannels: Array.isArray(input.settings?.timerChannels) ? structuredClone(input.settings.timerChannels) : undefined,
     channelTimers: Array.isArray(input.settings?.channelTimers) ? structuredClone(input.settings.channelTimers) : undefined,
     databaseRevision: Math.max(0, Number(input.settings?.databaseRevision || 0)),
@@ -254,6 +283,7 @@ export function sanitizeSimulationState(input: SimulationState, baseWeekStart = 
 }
 
 export function resetOperationalData(input: SimulationState): SimulationState {
+  assertLegacyTaskArchive(input.tasks || []);
   const state = sanitizeSimulationState({ ...input, availabilities: {}, meetings: [], events: [], tasks: [], messages: {} });
   return {
     ...state,

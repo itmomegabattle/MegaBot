@@ -29,6 +29,9 @@ let failNextTelegramEdit = false;
 let failNextTelegramSend = false;
 let rateLimitNextTelegramSend = false;
 let delayNextTelegramSendMs = 0;
+let holdDeleteMessage = false;
+let deleteHeld;
+let resumeDeleteMessage;
 let groupBotIsAdmin = true;
 let createdEventId = '';
 let serverErrors = '';
@@ -86,6 +89,18 @@ const fixture = {
       competencies: ['Дизайн'],
       primaryCompetency: 'Дизайн',
       facultyId: 'fac_test',
+    },
+    {
+      id: 'u_restore_candidate',
+      username: '@restore_candidate',
+      realName: 'Restore Candidate',
+      role: 'organizer',
+      avatarSeed: 'restore',
+      registered: false,
+      active: false,
+      deactivatedAt: '2026-01-01T00:00:00.000Z',
+      deactivatedBy: 'u_admin',
+      competencies: [],
     },
   ],
   faculties: [{ id: 'fac_test', name: 'Тестовый факультет' }],
@@ -182,32 +197,38 @@ const fakeTelegram = http.createServer((req, res) => {
     rawBody += chunk;
   });
   req.on('end', async () => {
-    const resultMessageId = req.url.endsWith('/sendMessage') ? nextTelegramMessageId++ : undefined;
+    const sendsMessage = /\/send(?:Rich)?Message$/.test(req.url);
+    const resultMessageId = sendsMessage ? nextTelegramMessageId++ : undefined;
     telegramCalls.push({
       path: req.url,
       body: rawBody ? JSON.parse(rawBody) : {},
       resultMessageId,
     });
+    if (holdDeleteMessage && req.url.endsWith('/deleteMessage')) {
+      holdDeleteMessage = false;
+      await new Promise(resolve => { resumeDeleteMessage = resolve; deleteHeld(); });
+    }
     if (failNextTelegramEdit && req.url.endsWith('/editMessageText')) {
       failNextTelegramEdit = false;
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, description: 'Bad Request: message to edit not found' }));
       return;
     }
-    if (failNextTelegramSend && req.url.endsWith('/sendMessage') && (typeof failNextTelegramSend !== 'string'
-      || String(JSON.parse(rawBody || '{}').text || '').includes(failNextTelegramSend))) {
+    const sentBody = telegramCalls.at(-1).body;
+    if (failNextTelegramSend && sendsMessage && (typeof failNextTelegramSend !== 'string'
+      || (sentBody.rich_message?.html ?? sentBody.text ?? '').includes(failNextTelegramSend))) {
       failNextTelegramSend = false;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error_code: 403, description: 'Forbidden: bot was blocked by the user' }));
       return;
     }
-    if (rateLimitNextTelegramSend && req.url.endsWith('/sendMessage')) {
+    if (rateLimitNextTelegramSend && sendsMessage) {
       rateLimitNextTelegramSend = false;
       res.writeHead(429, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error_code: 429, description: 'Too Many Requests', parameters: { retry_after: 300 } }));
       return;
     }
-    if (delayNextTelegramSendMs && req.url.endsWith('/sendMessage')) {
+    if (delayNextTelegramSendMs && sendsMessage) {
       const delayMs = delayNextTelegramSendMs;
       delayNextTelegramSendMs = 0;
       await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -265,6 +286,8 @@ try {
       TELEGRAM_DELIVERY_INTERVAL_MS: '0',
       TELEGRAM_PRIVATE_CHAT_INTERVAL_MS: '0',
       WEBAPP_URL: 'https://dead-tunnel.lhr.life',
+      // These assertions observe command responses; scheduled workers are verified separately.
+      BACKGROUND_SCHEDULERS_ENABLED: 'false',
       TELEGRAM_UPDATE_MODE: 'webhook',
       TELEGRAM_INBOX_AWAIT_PROCESSING: 'true',
       TELEGRAM_WEBHOOK_SECRET: telegramWebhookSecret,
@@ -289,6 +312,8 @@ try {
   assert.ok(telegramCalls.some((call) => call.path.endsWith('/setMyDescription')));
   assert.ok(telegramCalls.some((call) => (
     call.path.endsWith('/setChatMenuButton')
+    && !call.body.chat_id
+    && call.body.menu_button?.text === 'Открыть'
     && call.body.menu_button?.web_app?.url === 'https://megaorgiabot.ru'
   )));
 
@@ -337,6 +362,33 @@ try {
   assert.equal(legacySession.response.status, 401);
 
   const aliceTelegram = { id: 200, username: 'alice', first_name: 'Алиса' };
+  const unclaimedUsername = await request('/api/user/get-or-create', { initData: telegramInitData(aliceTelegram) });
+  assert.equal(unclaimedUsername.response.status, 403, 'an unbound username must not grant organizer access');
+  const inviteAdminAuth = await request('/api/user/get-or-create', { initData: telegramInitData({ id: 100, username: 'admin' }) });
+  const inviteAdminCookie = inviteAdminAuth.response.headers.get('set-cookie').split(';')[0];
+  const oldWriterPaused = new Promise(resolve => { deleteHeld = resolve; });
+  holdDeleteMessage = true;
+  const oldChatWriter = request('/api/telegram-webhook', { update_id: 887999, message: { message_id: 887999, chat: { id: 100, type: 'private' }, from: { id: 100, username: 'admin' }, text: '/help' } });
+  await oldWriterPaused;
+  let inviteResponse;
+  try {
+    inviteResponse = await request('/api/user/telegram-invite', { userId: 'u_alice', expectedVersion: 0 }, { cookie: inviteAdminCookie });
+  } finally { resumeDeleteMessage(); }
+  await oldChatWriter;
+
+  assert.equal(inviteResponse.response.status, 200);
+  const invitePayload = new URL(inviteResponse.data.inviteUrl).searchParams.get('start');
+  assert.match(invitePayload, /^invite_[A-Za-z0-9_-]{43}$/);
+  const rawInviteSecret = invitePayload.slice(7);
+  const inviteAdminState = (await request('/api/state', undefined, { cookie: inviteAdminCookie })).data;
+  assert.equal(inviteAdminState.users.some(user => 'telegramInviteHash' in user), false, 'even admin DTO must omit invite digests');
+  const inviteBeforeJoin = JSON.parse(await readFile(testDatabasePath, 'utf8'));
+  assert.equal(JSON.stringify(inviteBeforeJoin).includes(rawInviteSecret), false, 'admin invitation must only store a hash');
+  assert.match(inviteBeforeJoin.users.find(user => user.id === 'u_alice').telegramInviteHash, /^[a-f0-9]{64}$/, 'delayed old chat save must preserve the newly issued invitation');
+  await request('/api/telegram-webhook', { update_id: 888001, message: { message_id: 888001, chat: { id: 200, type: 'private' }, from: aliceTelegram, text: `/start ${invitePayload}` } });
+  const inviteAfterJoin = JSON.parse(await readFile(testDatabasePath, 'utf8'));
+  assert.equal(inviteAfterJoin.users.find(user => user.id === 'u_alice').telegramId, '200');
+  assert.equal(JSON.stringify(inviteAfterJoin).includes(rawInviteSecret), false, 'inbox and chat history must not retain the secret');
   const authNow = Math.floor(testStartMs / 1000);
   for (const authDate of [authNow - 300, authNow + 30]) {
     const boundaryAuth = await request('/api/user/get-or-create', {
@@ -455,7 +507,7 @@ try {
   const menuButtonCall = telegramCalls.find((call) => call.path.endsWith('/setChatMenuButton') && String(call.body.chat_id) === '200');
   assert.ok(menuButtonCall, 'the private chat must receive its own Mini App menu button configuration');
   assert.equal(menuButtonCall.body.menu_button.web_app.url, 'https://megaorgiabot.ru');
-  assert.equal(menuButtonCall.body.menu_button.text, 'Начать');
+  assert.equal(menuButtonCall.body.menu_button.text, 'Открыть');
   assert.ok(!telegramCalls.some((call) => String(call.body.text || '').includes('меняет администратор')));
   const startMenuCall = telegramCalls.find((call) => call.path.endsWith('/sendMessage') && call.body.reply_markup?.keyboard);
   assert.ok(String(startMenuCall.body.text).includes('MegaBot'));
@@ -609,7 +661,7 @@ try {
       text: 'Назад',
     },
   });
-  const menuAfterMeetings = telegramCalls.find((call) => call.path.endsWith('/sendMessage') && call.body.reply_markup?.keyboard);
+  const menuAfterMeetings = telegramCalls.find((call) => /\/send(?:Rich)?Message$/.test(call.path) && call.body.reply_markup?.keyboard);
   assert.ok(menuAfterMeetings.body.reply_markup.keyboard.flat().some((button) => button.text === 'Профиль'));
 
   telegramCalls.length = 0;
@@ -703,37 +755,29 @@ try {
     },
   });
   assert.ok(telegramCalls.some((call) => call.path.endsWith('/deleteMessage')));
-  assert.ok(telegramCalls.some((call) => (
-    call.path.endsWith('/sendMessage')
-    && String(call.body.text || '').includes('Мои слоты')
-    && call.body.reply_markup?.inline_keyboard
-  )));
-  const slotsSendCall = telegramCalls.find((call) => (
-    call.path.endsWith('/sendMessage') && call.body.reply_markup?.inline_keyboard
-  ));
-  const slotsNavigationCall = telegramCalls.find((call) => (
-    call.path.endsWith('/sendMessage') && call.body.reply_markup?.keyboard
-  ));
-  assert.deepEqual(slotsNavigationCall.body.reply_markup.keyboard.flat().map((button) => button.text), ['Меню']);
-  assert.equal(slotsNavigationCall.body.text, '\u2063');
-  assert.equal(slotsNavigationCall.body.reply_markup.is_persistent, true);
-  assert.ok(slotsNavigationCall.resultMessageId > slotsSendCall.resultMessageId, 'reply navigation must be sent after the inline slot panel');
-  const slotsNavigationState = JSON.parse(await readFile(`${testDatabasePath}.chat-panels.json`, 'utf8'));
-  assert.equal(slotsNavigationState.navigation['200'], slotsNavigationCall.resultMessageId, 'reply navigation anchor must survive a bot restart');
-  assert.deepEqual(slotsSendCall.body.reply_markup.inline_keyboard.flat().map((button) => button.callback_data), ['slot_edit']);
-  const slotsPanelId = slotsSendCall.resultMessageId;
+  function slotSummary() {
+    const summary = telegramCalls.find((call) => call.path.endsWith('/sendRichMessage')
+      && call.body.rich_message?.html?.includes('Мои слоты'));
+    assert.ok(summary, 'slot summary must be sent as Rich Message');
+    assert.deepEqual(summary.body.reply_markup.keyboard.flat().map((button) => button.text), ['Изменить', 'Назад']);
+    return summary;
+  }
+  const slotsSummary = slotSummary();
+  const slotsSummaryState = JSON.parse(await readFile(`${testDatabasePath}.chat-panels.json`, 'utf8'));
+  assert.equal(slotsSummaryState.panels['200'].current, slotsSummary.resultMessageId, 'slot summary panel ID must survive a bot restart');
 
-  telegramCalls.length = 0;
-  await request('/api/telegram-webhook', {
-    update_id: 1100,
-    callback_query: {
-      id: 'slots-edit-weeks',
-      from: aliceTelegram,
-      data: 'slot_edit',
-      message: { message_id: slotsPanelId, chat: { id: 200, type: 'private' } },
-    },
-  });
-  assert.ok(telegramCalls.some((call) => call.path.endsWith('/editMessageText') && call.body.reply_markup.inline_keyboard.flat().some((button) => button.callback_data === 'slot_week:1')));
+  async function openSlotEditor(updateId) {
+    telegramCalls.length = 0;
+    await request('/api/telegram-webhook', {
+      update_id: updateId,
+      message: { message_id: updateId, from: aliceTelegram, text: 'Изменить', chat: { id: 200, type: 'private' } },
+    });
+    const picker = telegramCalls.find((call) => call.path.endsWith('/sendMessage')
+      && call.body.reply_markup?.inline_keyboard?.flat().some((button) => button.callback_data === 'slot_week:1'));
+    assert.ok(picker, 'Изменить must open the inline week picker');
+    return picker.resultMessageId;
+  }
+  const slotsPanelId = await openSlotEditor(1100);
 
   telegramCalls.length = 0;
   await request('/api/telegram-webhook', {
@@ -945,10 +989,7 @@ try {
       message: { message_id: slotsPanelId, chat: { id: 200, type: 'private' } },
     },
   });
-  const slotsSavedMenu = telegramCalls.find((call) => call.path.endsWith('/editMessageText'));
-  assert.ok(slotsSavedMenu);
-  const slotsSavedButtons = slotsSavedMenu.body.reply_markup.inline_keyboard.flat().map((button) => button.callback_data);
-  assert.deepEqual(slotsSavedButtons, ['slot_edit']);
+  assert.ok(slotSummary().body.rich_message.html.includes('17:00'));
   const slotsSavedDatabase = JSON.parse(await readFile(testDatabasePath, 'utf8'));
   assert.deepEqual(slotsSavedDatabase.availabilities.u_alice.slots['2'], [17, 18, 19, 20, 21, 22]);
   const slotsSavedUiState = JSON.parse(await readFile(`${testDatabasePath}.chat-panels.json`, 'utf8'));
@@ -964,19 +1005,13 @@ try {
       text: 'Слоты',
     },
   });
-  const reopenedSlots = telegramCalls.find((call) => call.path.endsWith('/sendMessage') && call.body.reply_markup?.inline_keyboard);
-  assert.ok(reopenedSlots);
-  assert.ok(String(reopenedSlots.body.text).includes('Ср: 17:00, 18:00, 19:00, 20:00, 21:00, 22:00'));
-  assert.deepEqual(reopenedSlots.body.reply_markup.inline_keyboard.flat().map((button) => button.callback_data), ['slot_edit']);
-  const reopenedSlotsPanelId = reopenedSlots.resultMessageId;
-
-  for (const [updateId, id, data] of [[1411, 'slots-edit-again', 'slot_edit'], [1412, 'slots-week-again', 'slot_week:0']]) {
-    telegramCalls.length = 0;
-    await request('/api/telegram-webhook', {
-      update_id: updateId,
-      callback_query: { id, from: aliceTelegram, data, message: { message_id: reopenedSlotsPanelId, chat: { id: 200, type: 'private' } } },
-    });
-  }
+  assert.match(slotSummary().body.rich_message.html, /<th>Ср<\/th><td>[^<]*17:00[^<]*22:00/);
+  const reopenedSlotsPanelId = await openSlotEditor(1411);
+  telegramCalls.length = 0;
+  await request('/api/telegram-webhook', {
+    update_id: 1412,
+    callback_query: { id: 'slots-week-again', from: aliceTelegram, data: 'slot_week:0', message: { message_id: reopenedSlotsPanelId, chat: { id: 200, type: 'private' } } },
+  });
 
   telegramCalls.length = 0;
   await Promise.all([
@@ -1061,9 +1096,7 @@ try {
       text: 'Слоты',
     },
   });
-  const reopenedAfterRecovery = telegramCalls.find((call) => call.path.endsWith('/sendMessage') && call.body.reply_markup?.inline_keyboard);
-  assert.ok(reopenedAfterRecovery);
-  assert.deepEqual(reopenedAfterRecovery.body.reply_markup.inline_keyboard.flat().map((button) => button.callback_data), ['slot_edit']);
+  assert.match(slotSummary().body.rich_message.html, /<th>Пн<\/th><td>[^<]*17:00/);
 
   telegramCalls.length = 0;
   await request('/api/telegram-webhook', {
@@ -1077,7 +1110,7 @@ try {
   });
   assert.ok(telegramCalls.some((call) => (
     call.path.endsWith('/sendMessage')
-    && call.body.text.includes('нет в списке участников')
+    && call.body.text.includes('личная ссылка от администратора')
   )));
 
   await saveAvailabilityWeek('u_alice', 0, { 0: [18, 19] }, [1, 2, 2, 99, 'bad']);
@@ -1133,8 +1166,9 @@ try {
   assert.equal(taskResult.data.task.completedBy, undefined);
   assert.equal(taskResult.data.task.priority, 'critical');
   assert.deepEqual(taskResult.data.task.competencies, ['Дизайн', 'Продакшн']);
-  assert.equal(telegramCalls.filter((call) => call.path.endsWith('/sendMessage')).length, 2);
-  assert.ok(telegramCalls.filter((call) => call.path.endsWith('/sendMessage')).every((call) => call.body.disable_notification === true));
+  const taskNotifications = telegramCalls.filter((call) => /\/send(?:Rich)?Message$/.test(call.path));
+  assert.equal(taskNotifications.length, 2);
+  assert.ok(taskNotifications.every((call) => call.body.disable_notification === true));
 
   telegramCalls.length = 0;
   const openTaskResult = await request('/api/task/create', {
@@ -1148,9 +1182,9 @@ try {
     eventId: createdEventId,
   });
   assert.equal(openTaskResult.response.status, 200);
-  assert.ok(telegramCalls.filter((call) => call.path.endsWith('/sendMessage')).every((call) => call.body.disable_notification === true));
-  const openTaskAppLinks = telegramCalls
-    .filter((call) => call.path.endsWith('/sendMessage'))
+  const openTaskNotifications = telegramCalls.filter((call) => /\/send(?:Rich)?Message$/.test(call.path));
+  assert.ok(openTaskNotifications.every((call) => call.body.disable_notification === true));
+  const openTaskAppLinks = openTaskNotifications
     .flatMap((call) => call.body.reply_markup?.inline_keyboard?.flat() || [])
     .map((button) => button.web_app?.url)
     .filter(Boolean);
@@ -1240,7 +1274,7 @@ try {
     userId: 'u_alice',
   });
   assert.equal(selfClaim.response.status, 200);
-  assert.ok(telegramCalls.some((call) => call.path.endsWith('/sendMessage') && String(call.body.chat_id) === '200'));
+  assert.ok(telegramCalls.some((call) => /\/send(?:Rich)?Message$/.test(call.path) && String(call.body.chat_id) === '200'));
 
   const editedTask = await request('/api/task/update', {
     requesterId: 'u_alice',
@@ -1291,10 +1325,12 @@ try {
       text: 'Меню',
     },
   });
-  const deletedTaskManagementIds = telegramCalls
-    .filter((call) => call.path.endsWith('/deleteMessage'))
-    .map((call) => call.body.message_id);
-  assert.ok(taskManagementCardIds.every((messageId) => deletedTaskManagementIds.includes(messageId)), 'all task cards must be deleted when leaving task management');
+  const taskCardsDeleted = () => taskManagementCardIds.every(messageId =>
+    telegramCalls.some(call => call.path.endsWith('/deleteMessage') && call.body.message_id === messageId));
+  for (let attempt = 0; attempt < 50 && !taskCardsDeleted(); attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.ok(taskCardsDeleted(), 'all task cards must be deleted when leaving task management');
 
   const executorComment = await request('/api/task/comment', {
     requesterId: 'u_alice',
@@ -1352,7 +1388,7 @@ try {
   assert.equal(missingSlotsBroadcast.data.recipients, 2);
   assert.equal(missingSlotsBroadcast.data.availabilityWeekIndex, 0);
   assert.deepEqual(
-    telegramCalls.filter((call) => call.path.endsWith('/sendMessage')).map((call) => String(call.body.chat_id)).sort(),
+    telegramCalls.filter((call) => /\/send(?:Rich)?Message$/.test(call.path)).map((call) => String(call.body.chat_id)).sort(),
     ['100', '300'],
   );
 
@@ -1367,7 +1403,7 @@ try {
   assert.equal(missingNextWeekBroadcast.data.recipients, 2, 'saving the current week must preserve the submitted next week');
   assert.equal(missingNextWeekBroadcast.data.availabilityWeekIndex, 1);
   assert.deepEqual(
-    telegramCalls.filter((call) => call.path.endsWith('/sendMessage')).map((call) => String(call.body.chat_id)).sort(),
+    telegramCalls.filter((call) => /\/send(?:Rich)?Message$/.test(call.path)).map((call) => String(call.body.chat_id)).sort(),
     ['100', '300'],
   );
 
@@ -1383,8 +1419,9 @@ try {
   assert.equal(blockBroadcast.response.status, 200);
   assert.equal(blockBroadcast.data.recipients, 2);
   assert.equal(blockBroadcast.data.delivered, 2);
-  assert.ok(telegramCalls.every((call) => !call.path.endsWith('/sendMessage') || ['100', '200'].includes(String(call.body.chat_id))));
-  assert.ok(telegramCalls.some((call) => call.path.endsWith('/sendMessage') && String(call.body.text || '').includes('Автор:')));
+  const blockBroadcastCalls = telegramCalls.filter(call => /\/send(?:Rich)?Message$/.test(call.path));
+  assert.deepEqual(blockBroadcastCalls.map(call => String(call.body.chat_id)).sort(), ['100', '200']);
+  assert.ok(blockBroadcastCalls.some(call => (call.body.rich_message?.html ?? call.body.text ?? '').includes('Автор:')));
 
   sessionCookie = sessionBeforeBroadcast;
   telegramCalls.length = 0;
@@ -1395,9 +1432,10 @@ try {
     body: 'Рассылка от обычного участника команды',
   });
   assert.equal(memberBroadcast.response.status, 200);
-  const memberBroadcastMessage = telegramCalls.find((call) => call.path.endsWith('/sendMessage'));
-  assert.ok(String(memberBroadcastMessage?.body.text || '').includes('Автор:'));
-  assert.ok(String(memberBroadcastMessage?.body.text || '').includes('Алиса Командная'));
+  const memberBroadcastMessage = telegramCalls.find((call) => /\/send(?:Rich)?Message$/.test(call.path));
+  const memberBroadcastText = memberBroadcastMessage?.body.rich_message?.html ?? memberBroadcastMessage?.body.text ?? '';
+  assert.ok(memberBroadcastText.includes('Автор:'));
+  assert.ok(memberBroadcastText.includes('Алиса Командная'));
   sessionCookie = adminSessionCookie;
 
   const unlinkedUser = await request('/api/user/add', {
@@ -1420,7 +1458,7 @@ try {
   assert.equal(peopleBroadcast.data.delivered, 1);
   assert.equal(peopleBroadcast.data.unavailable, 1);
   assert.equal(peopleBroadcast.data.failed, 0);
-  assert.equal(String(telegramCalls.find((call) => call.path.endsWith('/sendMessage')).body.chat_id), '300');
+  assert.equal(String(telegramCalls.find((call) => /\/send(?:Rich)?Message$/.test(call.path)).body.chat_id), '300');
 
   const unavailableBroadcast = await request('/api/team/broadcast', {
     requesterId: 'u_admin',
@@ -1442,6 +1480,10 @@ try {
   assert.equal(rejectedBroadcast.response.status, 502);
   assert.equal(rejectedBroadcast.data.delivered, 0);
   assert.equal(rejectedBroadcast.data.failed, 1);
+  const unlinkedInvite = await request('/api/user/telegram-invite', { userId: unlinkedUser.data.user.id, expectedVersion: 0 }, { cookie: adminSessionCookie });
+  assert.equal(unlinkedInvite.response.status, 200);
+  const unlinkedInvitePayload = new URL(unlinkedInvite.data.inviteUrl).searchParams.get('start');
+  await request('/api/telegram-webhook', { update_id: 888002, message: { message_id: 888002, chat: { id: 555, type: 'private' }, from: { id: 555, username: 'unlinked_user' }, text: `/start ${unlinkedInvitePayload}` } });
   const unlinkedAuth = await request('/api/user/get-or-create', {
     initData: telegramInitData({ id: 555, username: 'unlinked_user', first_name: 'Неподключённый' }),
   });
@@ -1454,8 +1496,10 @@ try {
   assert.equal(removeUnlinkedUser.response.status, 200);
   assert.equal(removeUnlinkedUser.data.user.active, false);
   assert.ok(removeUnlinkedUser.data.user.deactivatedAt);
-  const stateAfterDeactivation = await request('/api/state');
-  assert.equal(stateAfterDeactivation.data.users.find((user) => user.id === unlinkedUser.data.user.id).active, false);
+  const stateAfterRemoval = await request('/api/state');
+  assert.ok(!stateAfterRemoval.data.users.some((user) => user.id === unlinkedUser.data.user.id));
+  const persistedAfterRemoval = JSON.parse(await readFile(testDatabasePath, 'utf8'));
+  assert.ok(!persistedAfterRemoval.users.some((user) => user.id === unlinkedUser.data.user.id));
   const deletedUserSession = await request('/api/state', undefined, { cookie: unlinkedSessionCookie });
   assert.equal(deletedUserSession.response.status, 401);
   sessionCookie = sessionBeforeBroadcast;
@@ -1519,7 +1563,7 @@ try {
   });
   let notificationStarted = false;
   for (let attempt = 0; attempt < 200; attempt += 1) {
-    notificationStarted = telegramCalls.some((call) => call.path.endsWith('/sendMessage'));
+    notificationStarted = telegramCalls.some((call) => /\/send(?:Rich)?Message$/.test(call.path));
     if (notificationStarted) break;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
@@ -1558,16 +1602,18 @@ try {
   assert.equal(pastMeeting.response.status, 400);
   assert.ok(pastMeeting.data.fieldErrors.date);
   assert.equal(telegramCalls.length, notificationsBeforeInvalidMeetingShapes, 'invalid meeting payloads must not notify anyone');
+  const isTelegramSend = call => /\/send(?:Rich)?Message$/.test(call.path);
+  const telegramMessageText = call => call?.body.rich_message?.html ?? call?.body.text ?? '';
   const invalidWeekendTime = await request('/api/meeting', {
     title: 'Неверное время в выходной', type: 'general', date: '2030-01-05', time: '24:00', duration: 1, hostId: 'u_admin', participants: 'all',
   });
   assert.equal(invalidWeekendTime.response.status, 400);
-  assert.equal(telegramCalls.filter((call) => call.path.endsWith('/sendMessage')).length, 3);
+  assert.equal(telegramCalls.filter((call) => isTelegramSend(call)).length, 3);
   assert.ok(!telegramCalls.some((call) => call.body.chat_id === '400'));
-  assert.ok(!telegramCalls.some((call) => String(call.body.text || '').includes('Придут:')), 'meeting notifications must not embed the attendee list');
-  assert.ok(telegramCalls.some((call) => String(call.body.text || '').includes('Среда, 02.01.30')), 'meeting notifications must include the weekday and date');
+  assert.ok(!telegramCalls.some((call) => telegramMessageText(call).includes('Придут:')), 'meeting notifications must not embed the attendee list');
+  assert.ok(telegramCalls.some((call) => telegramMessageText(call).includes('Среда, 02.01.30')), 'meeting notifications must include the weekday and date');
   const meetingRsvpAction = `meeting_rsvp:${meetingResult.data.meeting.id}:yes`;
-  const isMeetingRsvpNotification = (call) => call.path.endsWith('/sendMessage')
+  const isMeetingRsvpNotification = (call) => isTelegramSend(call)
     && call.body.reply_markup?.inline_keyboard?.flat().some((button) => button.callback_data === meetingRsvpAction);
   const hostMeetingNotification = telegramCalls.find((call) => isMeetingRsvpNotification(call) && String(call.body.chat_id) === '100');
   const aliceMeetingNotification = telegramCalls.find((call) => isMeetingRsvpNotification(call) && String(call.body.chat_id) === '200');
@@ -1596,7 +1642,7 @@ try {
   const rsvpMarkupUpdate = telegramCalls.find((call) => call.path.endsWith('/editMessageReplyMarkup'));
   assert.ok(rsvpMarkupUpdate, 'meeting RSVP must update the pressed button');
   assert.match(rsvpMarkupUpdate.body.reply_markup.inline_keyboard[0][0].text, /выбрано/);
-  assert.ok(telegramCalls.some((call) => call.path.endsWith('/answerCallbackQuery') && String(call.body.text || '').length > 0));
+  assert.ok(telegramCalls.some((call) => call.path.endsWith('/answerCallbackQuery') && telegramMessageText(call).length > 0));
 
   telegramCalls.length = 0;
   await request('/api/telegram-webhook', {
@@ -1638,7 +1684,7 @@ try {
   assert.equal(attendMeeting.response.status, 200);
   assert.equal(attendMeeting.data.response, 'yes');
   assert.ok(attendMeeting.data.meeting.attendeeIds.includes('u_alice'));
-  assert.equal(telegramCalls.filter((call) => call.path.endsWith('/sendMessage')).length, 0, 'RSVP changes must not notify the meeting host');
+  assert.equal(telegramCalls.filter((call) => isTelegramSend(call)).length, 0, 'RSVP changes must not notify the meeting host');
 
   telegramCalls.length = 0;
   const meetingUpdate = await request('/api/meeting/update', {
@@ -1649,13 +1695,14 @@ try {
     participants: ['u_alice'],
   });
   assert.equal(meetingUpdate.response.status, 200);
-  assert.equal(telegramCalls.filter((call) => call.path.endsWith('/sendMessage')).length, 3);
-  const meetingUpdateNotification = telegramCalls.find((call) => call.path.endsWith('/sendMessage'));
-  assert.ok(String(meetingUpdateNotification?.body.text || '').includes('❗Время: 18:00 → 17:00'));
-  assert.ok(String(meetingUpdateNotification?.body.text || '').includes('❗Описание:'));
-  assert.ok(String(meetingUpdateNotification?.body.text || '').includes('Длительность:'));
-  assert.ok(String(meetingUpdateNotification?.body.text || '').includes('Что изменилось'));
-  assert.ok(!String(meetingUpdateNotification?.body.text || '').includes('Придут:'));
+  assert.equal(telegramCalls.filter((call) => isTelegramSend(call)).length, 3);
+  const meetingUpdateNotification = telegramCalls.find((call) => isTelegramSend(call));
+  const meetingUpdateHtml = meetingUpdateNotification?.body.rich_message?.html ?? '';
+  assert.match(meetingUpdateHtml, /<th>Время<\/th><td>18:00 → 17:00<\/td>/);
+  assert.ok(meetingUpdateHtml.includes('<th>Описание</th><td>Было: не указано<br>Стало: Обновлённое описание</td>'));
+  assert.ok(!meetingUpdateHtml.includes('<th>Длительность</th>'));
+  assert.ok(meetingUpdateHtml.includes('Что изменилось'));
+  assert.ok(!meetingUpdateHtml.includes('Придут:'));
 
   telegramCalls.length = 0;
   const meetingDelete = await request('/api/meeting/delete', {
@@ -1664,8 +1711,8 @@ try {
   });
   assert.equal(meetingDelete.response.status, 200);
   assert.equal(meetingDelete.data.meeting.status, 'cancelled');
-  assert.equal(telegramCalls.filter((call) => call.path.endsWith('/sendMessage')).length, 1);
-  assert.ok(telegramCalls.some((call) => String(call.body.text || '').includes('Среда, 02.01.30')));
+  assert.equal(telegramCalls.filter((call) => isTelegramSend(call)).length, 1);
+  assert.ok(telegramCalls.some((call) => telegramMessageText(call).includes('Среда, 02.01.30')));
 
   telegramCalls.length = 0;
   const taskCompletionSession = sessionCookie;
@@ -1679,9 +1726,9 @@ try {
   assert.equal(completed.response.status, 200);
   assert.equal(completed.data.task.timeSpentMinutes, 95);
   assert.equal(completed.data.task.completedBy, 'u_admin');
-  const completionNotification = telegramCalls.find((call) => call.path.endsWith('/sendMessage'));
-  assert.ok(String(completionNotification?.body.text || '').includes('Завершил: Администратор'));
-  assert.ok(!String(completionNotification?.body.text || '').includes('Борис Командный'));
+  const completionNotification = telegramCalls.find((call) => isTelegramSend(call));
+  assert.match(telegramMessageText(completionNotification), /(?:Завершил: |<th>Завершил<\/th><td>)Администратор/);
+  assert.ok(!telegramMessageText(completionNotification).includes('Борис Командный'));
   sessionCookie = taskCompletionSession;
   const reopened = await request('/api/task/status', {
     requesterId: 'u_alice', taskId: taskResult.data.task.id, status: 'in_progress',
@@ -1705,7 +1752,7 @@ try {
   assert.equal(editedCompletion.response.status, 200);
   assert.equal(editedCompletion.data.task.completedBy, 'u_alice');
   assert.equal(editedCompletion.data.alreadyApplied, true);
-  assert.equal(telegramCalls.some((call) => call.path.endsWith('/sendMessage')), false, 'unchanged completion retry must not notify twice');
+  assert.equal(telegramCalls.some((call) => isTelegramSend(call)), false, 'unchanged completion retry must not notify twice');
   sessionCookie = taskCompletionSession;
   const commentAfterCompletion = await request('/api/task/comment', {
     requesterId: 'u_alice', taskId: taskResult.data.task.id, assigneeId: 'u_alice', side: 'executor', text: 'Поздний комментарий',
@@ -1749,7 +1796,7 @@ try {
   assert.equal(facultyTask.response.status, 200);
   assert.equal(facultyTask.data.task.eventId, createdEventId);
   assert.deepEqual(facultyTask.data.task.assignedTo, ['u_faculty']);
-  assert.equal(telegramCalls.filter((call) => call.path.endsWith('/sendMessage')).length, 1);
+  assert.equal(telegramCalls.filter((call) => isTelegramSend(call)).length, 1);
 
   telegramCalls.length = 0;
   const facultyTaskUpdate = await request('/api/faculty/task/update', {
@@ -1759,8 +1806,8 @@ try {
   });
   assert.equal(facultyTaskUpdate.response.status, 200);
   assert.equal(facultyTaskUpdate.data.task.assignedTo, null);
-  assert.equal(telegramCalls.filter((call) => call.path.endsWith('/sendMessage')).length, 1);
-  assert.ok(telegramCalls.some((call) => call.body.text.includes('больше не исполнитель')));
+  assert.equal(telegramCalls.filter((call) => isTelegramSend(call)).length, 1);
+  assert.ok(telegramCalls.some((call) => telegramMessageText(call).includes('больше не исполнитель')));
 
   telegramCalls.length = 0;
   const cancelledFacultyTask = await request('/api/task/delete', {
@@ -1771,7 +1818,7 @@ try {
   assert.equal(cancelledFacultyTask.data.task.status, 'cancelled');
   assert.ok(cancelledFacultyTask.data.task.cancelledAt);
   assert.equal(cancelledFacultyTask.data.task.cancelledBy, 'u_alice');
-  assert.equal(telegramCalls.filter((call) => call.path.endsWith('/sendMessage')).length, 0);
+  assert.equal(telegramCalls.filter((call) => isTelegramSend(call)).length, 0);
   const editCancelledTask = await request('/api/faculty/task/update', {
     requesterId: 'u_alice',
     taskId: facultyTask.data.task.id,
@@ -1790,8 +1837,8 @@ try {
     },
   });
   assert.ok(telegramCalls.some((call) => (
-    call.path.endsWith('/sendMessage')
-    && String(call.body.text || '').includes('Чат привязан')
+    isTelegramSend(call)
+    && telegramMessageText(call).includes('Чат привязан')
   )));
   const boundChatCommandsCall = telegramCalls.find((call) => (
     call.path.endsWith('/setMyCommands')
@@ -1816,7 +1863,7 @@ try {
       text: '/bindimportant',
     },
   });
-  const importantBindingMessage = telegramCalls.find((call) => call.path.endsWith('/sendMessage'));
+  const importantBindingMessage = telegramCalls.find((call) => isTelegramSend(call));
   assert.equal(importantBindingMessage?.body.message_thread_id, 321);
   assert.ok(!telegramCalls.some((call) => call.path.endsWith('/deleteMessage') && call.body.message_id === 20001));
 
@@ -1828,16 +1875,16 @@ try {
   });
   assert.equal(importantMeeting.response.status, 200);
   const importantTopicNotification = telegramCalls.find((call) => (
-    call.path.endsWith('/sendMessage')
+    isTelegramSend(call)
     && call.body.chat_id === '-100500'
     && call.body.message_thread_id === 321
   ));
   assert.ok(importantTopicNotification, 'meeting notifications must be duplicated into the IMPORTANT topic');
   assert.equal(telegramCalls.filter((call) => (
-    call.path.endsWith('/sendMessage')
+    isTelegramSend(call)
     && call.body.chat_id === '-100500'
     && call.body.message_thread_id === 321
-    && String(call.body.text || '').includes('Встреча для важного топика')
+    && telegramMessageText(call).includes('Встреча для важного топика')
   )).length, 1, 'a terminal 403 must not be retried blindly');
   const failedImportantDeliveries = await request('/api/notification-deliveries?status=failed', undefined, { cookie: adminSessionCookie });
   assert.equal(failedImportantDeliveries.response.status, 200);
@@ -1852,7 +1899,7 @@ try {
   assert.equal(retriedImportantDelivery.data.retried, 1);
   const recoveredDeliveries = await request('/api/notification-deliveries', undefined, { cookie: adminSessionCookie });
   assert.ok(recoveredDeliveries.data.deliveries.some((delivery) => delivery.id === failedImportantDelivery.id && delivery.status === 'sent'));
-  assert.ok(!String(importantTopicNotification.body.text || '').includes('Придут:'));
+  assert.ok(!telegramMessageText(importantTopicNotification).includes('Придут:'));
 
   rateLimitNextTelegramSend = true;
   const rateLimitedTaskReminder = await request('/api/task/notify', {
@@ -1876,10 +1923,10 @@ try {
   assert.equal(setupMeeting.data.meeting.duration, 12);
   assert.equal(setupMeeting.data.meeting.topic, '');
   assert.equal(setupMeeting.data.meeting.description, '');
-  const setupNotifications = telegramCalls.filter((call) => call.path.endsWith('/sendMessage'));
-  assert.ok(setupNotifications.some((call) => /Длительность:.*12.*ч/.test(String(call.body.text || ''))), 'setup notification must use selected duration');
-  assert.ok(setupNotifications.some((call) => String(call.body.text || '').includes('Новый монтаж запланирован!')));
-  assert.ok(setupNotifications.some((call) => String(call.body.text || '').includes('Тестовое мероприятие — обновлено')));
+  const setupNotifications = telegramCalls.filter((call) => isTelegramSend(call));
+  assert.ok(setupNotifications.some((call) => /<th>Длительность<\/th><td>12[^<]*ч/.test(telegramMessageText(call))), 'setup notification must use selected duration');
+  assert.ok(setupNotifications.some((call) => telegramMessageText(call).includes('<h3>Намечается монтаж)</h3>')));
+  assert.ok(setupNotifications.some((call) => telegramMessageText(call).includes('Тестовое мероприятие — обновлено')));
   assert.ok(setupNotifications.some((call) => call.body.chat_id === '-100500' && call.body.message_thread_id === 321), 'setup notifications must be duplicated into IMPORTANT');
   assert.ok(setupNotifications.some((call) => String(call.body.chat_id) === '100'), 'setup host must receive a personal notification');
   assert.ok(setupNotifications.some((call) => String(call.body.chat_id) === '200'), 'whole team must receive setup notifications');
@@ -1909,7 +1956,7 @@ try {
     });
     assert.equal(invalidUpdate.response.status, 400);
   }
-  assert.ok(telegramCalls.some((call) => String(call.body.text || '').includes('Монтаж изменён')));
+  assert.ok(telegramCalls.some((call) => telegramMessageText(call).includes('Монтаж изменён')));
 
   telegramCalls.length = 0;
   const beforeVibeSession = sessionCookie;
@@ -1925,8 +1972,8 @@ try {
   assert.equal(vibeMeeting.data.meeting.time, '03:15', 'vibes must be allowed outside availability hours');
   assert.deepEqual(vibeMeeting.data.meeting.participants, ['u_alice']);
   assert.equal(vibeMeeting.data.meeting.topic, 'Неформально общаемся');
-  const vibeNotifications = telegramCalls.filter((call) => call.path.endsWith('/sendMessage'));
-  assert.ok(vibeNotifications.some((call) => String(call.body.text).includes('Новый вайбик запланирован!')));
+  const vibeNotifications = telegramCalls.filter((call) => isTelegramSend(call));
+  assert.ok(vibeNotifications.some((call) => telegramMessageText(call).includes('МегаОтдых')));
   assert.ok(vibeNotifications.some((call) => call.body.chat_id === '-100500' && call.body.message_thread_id === 321));
   assert.ok(vibeNotifications.some((call) => String(call.body.chat_id) === '100'));
   assert.ok(vibeNotifications.some((call) => String(call.body.chat_id) === '200'));
@@ -1944,12 +1991,12 @@ try {
   assert.equal(vibeUpdate.data.meeting.kind, 'vibe', 'editing without a kind must preserve vibe');
   assert.equal(vibeUpdate.data.meeting.date, '06.01.30', 'vibes must remain editable to a weekend');
   assert.equal(vibeUpdate.data.meeting.time, '23:45', 'vibes must remain editable to any time of day');
-  assert.ok(telegramCalls.some((call) => String(call.body.text || '').includes('Вайбик изменён')));
+  assert.ok(telegramCalls.some((call) => telegramMessageText(call).includes('Вайбик изменён')));
   assert.equal((await request('/api/state')).data.meetings.find((item) => item.id === vibeMeeting.data.meeting.id).kind, 'vibe');
   telegramCalls.length = 0;
   const vibeDelete = await request('/api/meeting/delete', { requesterId: 'u_admin', meetingId: vibeMeeting.data.meeting.id });
   assert.equal(vibeDelete.response.status, 200);
-  assert.ok(telegramCalls.some((call) => String(call.body.text || '').includes('Вайбик отменён.')));
+  assert.ok(telegramCalls.some((call) => telegramMessageText(call).includes('Вайбик отменён.')));
   sessionCookie = beforeVibeSession;
 
   sessionCookie = adminSessionCookie;
@@ -2030,12 +2077,12 @@ try {
       text: '/slots',
     },
   });
-  const missingSlotsMessage = telegramCalls.find((call) => call.path.endsWith('/sendMessage'));
+  const missingSlotsMessage = telegramCalls.find((call) => isTelegramSend(call));
   assert.ok(missingSlotsMessage);
   assert.equal(missingSlotsMessage.body.message_thread_id, 77);
   assert.ok(!telegramCalls.some((call) => call.path.endsWith('/deleteMessage') && call.body.message_id === 201));
-  assert.ok(String(missingSlotsMessage.body.text || '').includes('@alice'));
-  assert.ok(String(missingSlotsMessage.body.text || '').includes('@admin'));
+  assert.ok(telegramMessageText(missingSlotsMessage).includes('@alice'));
+  assert.ok(telegramMessageText(missingSlotsMessage).includes('@admin'));
 
   const completedAvailability = await saveAvailabilityWeek('u_alice', 0, { 2: [18] }, [0, 1, 2, 3, 4]);
   assert.equal(completedAvailability.response.status, 200);
@@ -2051,10 +2098,10 @@ try {
       text: '/slots',
     },
   });
-  const completedSlotsMessage = telegramCalls.find((call) => call.path.endsWith('/sendMessage'));
+  const completedSlotsMessage = telegramCalls.find((call) => isTelegramSend(call));
   assert.ok(completedSlotsMessage);
-  assert.ok(!String(completedSlotsMessage.body.text || '').includes('@alice'));
-  assert.ok(String(completedSlotsMessage.body.text || '').includes('@admin'));
+  assert.ok(!telegramMessageText(completedSlotsMessage).includes('@alice'));
+  assert.ok(telegramMessageText(completedSlotsMessage).includes('@admin'));
 
   telegramCalls.length = 0;
   await request('/api/telegram-webhook', {
@@ -2067,9 +2114,9 @@ try {
     },
   });
   assert.ok(telegramCalls.some((call) => (
-    call.path.endsWith('/sendMessage')
-    && String(call.body.text || '').includes('@admin')
-    && String(call.body.text || '').includes('@alice')
+    isTelegramSend(call)
+    && telegramMessageText(call).includes('@admin')
+    && telegramMessageText(call).includes('@alice')
   )));
 
   telegramCalls.length = 0;
@@ -2082,7 +2129,7 @@ try {
       text: 'Обычное сообщение участника',
     },
   });
-  assert.equal(telegramCalls.filter((call) => call.path.endsWith('/sendMessage')).length, 0);
+  assert.equal(telegramCalls.filter((call) => isTelegramSend(call)).length, 0);
 
   await request('/api/telegram-webhook', {
     update_id: 212,
@@ -2106,14 +2153,14 @@ try {
       text: '/all@megaorgi_bot',
     },
   });
-  const allParticipantsMessage = telegramCalls.find((call) => call.path.endsWith('/sendMessage'));
+  const allParticipantsMessage = telegramCalls.find((call) => isTelegramSend(call));
   assert.equal(allParticipantsMessage?.body.message_thread_id, 88);
-  assert.ok(String(allParticipantsMessage?.body.text || '').includes('@admin'));
-  assert.ok(String(allParticipantsMessage?.body.text || '').includes('@chat_only'));
-  assert.ok(String(allParticipantsMessage?.body.text || '').includes('tg://user?id=600'));
-  assert.ok(!String(allParticipantsMessage?.body.text || '').includes('Уведомление'));
-  assert.ok(!String(allParticipantsMessage?.body.text || '').includes('Автор:'));
-  assert.equal(telegramCalls.filter((call) => call.path.endsWith('/sendMessage')).length, 1);
+  assert.ok(telegramMessageText(allParticipantsMessage).includes('@admin'));
+  assert.ok(telegramMessageText(allParticipantsMessage).includes('@chat_only'));
+  assert.ok(telegramMessageText(allParticipantsMessage).includes('tg://user?id=600'));
+  assert.ok(!telegramMessageText(allParticipantsMessage).includes('Уведомление'));
+  assert.ok(!telegramMessageText(allParticipantsMessage).includes('Автор:'));
+  assert.equal(telegramCalls.filter((call) => isTelegramSend(call)).length, 1);
   assert.ok(!telegramCalls.some((call) => call.path.endsWith('/deleteMessage')));
 
   telegramCalls.length = 0;
@@ -2128,8 +2175,8 @@ try {
     },
   });
   assert.ok(!telegramCalls.some((call) => call.path.includes('/getChatMember')));
-  assert.equal(telegramCalls.filter((call) => call.path.endsWith('/sendMessage')).length, 1);
-  assert.ok(String(telegramCalls.find((call) => call.path.endsWith('/sendMessage'))?.body.text || '').includes('@admin'));
+  assert.equal(telegramCalls.filter((call) => isTelegramSend(call)).length, 1);
+  assert.ok(telegramMessageText(telegramCalls.find(isTelegramSend)).includes('@admin'));
   groupBotIsAdmin = true;
 
   telegramCalls.length = 0;
@@ -2142,7 +2189,7 @@ try {
       text: '/all_design',
     },
   });
-  const blockPrompt = telegramCalls.find((call) => call.path.endsWith('/sendMessage') && String(call.body.text || '').includes('следующим сообщением'));
+  const blockPrompt = telegramCalls.find((call) => isTelegramSend(call) && telegramMessageText(call).includes('следующим сообщением'));
   assert.ok(blockPrompt);
   telegramCalls.length = 0;
   await request('/api/telegram-webhook', {
@@ -2155,7 +2202,7 @@ try {
     },
   });
   assert.ok(telegramCalls.some((call) => call.path.endsWith('/deleteMessage') && call.body.message_id === blockPrompt.resultMessageId));
-  assert.ok(telegramCalls.some((call) => call.path.endsWith('/sendMessage') && String(call.body.text || '').includes('отменено')));
+  assert.ok(telegramCalls.some((call) => isTelegramSend(call) && telegramMessageText(call).includes('отменено')));
 
   telegramCalls.length = 0;
   await request('/api/telegram-webhook', {
@@ -2167,10 +2214,10 @@ try {
       text: '/all_design Проверка дизайна',
     },
   });
-  const designMessage = telegramCalls.find((call) => call.path.endsWith('/sendMessage'));
-  assert.ok(String(designMessage?.body.text || '').includes('Проверка дизайна'));
-  assert.ok(String(designMessage?.body.text || '').includes('@alice'));
-  assert.ok(!String(designMessage?.body.text || '').includes('@bob'));
+  const designMessage = telegramCalls.find((call) => isTelegramSend(call));
+  assert.ok(telegramMessageText(designMessage).includes('Проверка дизайна'));
+  assert.ok(telegramMessageText(designMessage).includes('@alice'));
+  assert.ok(!telegramMessageText(designMessage).includes('@bob'));
 
   await request('/api/telegram-webhook', {
     update_id: 216,
@@ -2192,8 +2239,8 @@ try {
       text: '/all Проверка выхода',
     },
   });
-  const afterLeaveMessage = telegramCalls.find((call) => call.path.endsWith('/sendMessage'));
-  assert.ok(!String(afterLeaveMessage?.body.text || '').includes('tg://user?id=600'));
+  const afterLeaveMessage = telegramCalls.find((call) => isTelegramSend(call));
+  assert.ok(!telegramMessageText(afterLeaveMessage).includes('tg://user?id=600'));
 
   telegramCalls.length = 0;
   await request('/api/telegram-webhook', {
@@ -2206,7 +2253,7 @@ try {
       text: '/checkin',
     },
   });
-  const checkinPrompt = telegramCalls.find((call) => call.path.endsWith('/sendMessage') && String(call.body.text || '').includes('название переклички'));
+  const checkinPrompt = telegramCalls.find((call) => isTelegramSend(call) && telegramMessageText(call).includes('название переклички'));
   assert.ok(checkinPrompt);
   assert.ok(!telegramCalls.some((call) => call.body.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data === 'group_checkin'));
   telegramCalls.length = 0;
@@ -2221,12 +2268,12 @@ try {
     },
   });
   const checkinMessage = telegramCalls.find((call) => (
-    call.path.endsWith('/sendMessage')
+    isTelegramSend(call)
     && call.body.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data === 'group_checkin'
   ));
   assert.ok(checkinMessage);
   assert.equal(checkinMessage.body.message_thread_id, 99);
-  assert.ok(String(checkinMessage.body.text || '').includes('Репетиция'));
+  assert.ok(telegramMessageText(checkinMessage).includes('Репетиция'));
   assert.ok(telegramCalls.some((call) => call.path.endsWith('/deleteMessage') && call.body.message_id === checkinPrompt.resultMessageId));
   assert.ok(!telegramCalls.some((call) => call.path.endsWith('/deleteMessage') && call.body.message_id === 2201));
   const checkinPanelId = checkinMessage.resultMessageId;
@@ -2247,6 +2294,24 @@ try {
   assert.ok(telegramCalls.some((call) => call.path.endsWith('/editMessageText')));
 
   const activeSessionCookie = sessionCookie;
+  sessionCookie = adminSessionCookie;
+  const restoreId = 'u_restore_candidate';
+  const disabledState = JSON.parse(await readFile(testDatabasePath, 'utf8'));
+  const disabledUser = disabledState.users.find(user => user.id === restoreId);
+  assert.equal(disabledUser.active, false);
+  const duplicateDisabled = await request('/api/user/add', { realName: 'Duplicate', username: '@restore_candidate' });
+  assert.equal(duplicateDisabled.response.status, 400); assert.match(duplicateDisabled.data.error, /отключён/);
+  const restoreBody = { userId: restoreId, expectedDeactivatedAt: disabledUser.deactivatedAt, confirmed: true };
+  sessionCookie = aliceSessionBeforeAdmin;
+  assert.equal((await request('/api/user/restore', restoreBody)).response.status, 403);
+  sessionCookie = adminSessionCookie;
+  assert.equal((await request('/api/user/restore', { ...restoreBody, confirmed: false })).response.status, 400);
+  assert.equal((await request('/api/user/restore', { ...restoreBody, expectedDeactivatedAt: 'stale' })).response.status, 409);
+  assert.equal((await request('/api/user/restore', restoreBody)).response.status, 200);
+  const restoredUser = (await request('/api/state')).data.users.find(user => user.id === restoreId);
+  assert.equal(restoredUser.active, true); assert.equal(restoredUser.registered, false);
+  assert.equal(restoredUser.username, '@restore_candidate'); assert.equal(restoredUser.deactivatedAt, undefined);
+  assert.equal((await request('/api/user/restore', restoreBody)).response.status, 409);
   sessionCookie = aliceSessionBeforeAdmin;
   const adminOnlySpoofCases = [
     ['/api/integrations/google-sheets/mapping?requesterId=u_admin', undefined],
@@ -2307,11 +2372,10 @@ try {
   assert.equal(sharedWeekMetadata.data.settings.availabilityWeekMetadata[currentWeekStart()].description, 'Закрываем последние задачи перед мероприятием.');
 
   const database = JSON.parse(await readFile(testDatabasePath, 'utf8'));
-  assert.equal(database.users.length, fixture.users.length + 2, 'deactivated profiles must remain for historical references');
-  assert.deepEqual(
-    database.users.filter((user) => user.active === false).map((user) => user.username).sort(),
-    ['@not_marked_suggestion', '@unlinked_user'],
-  );
+  assert.deepEqual(database.users.map(user => user.id).sort(), fixture.users.map(user => user.id).sort(),
+    'purged test users must be absent and the restored fixture must retain its ID');
+  assert.equal(database.users.filter(user => user.id === restoreId).length, 1, 'restore must not create a duplicate');
+  assert.ok(database.users.every(user => user.active !== false), 'the restored fixture must be active');
   assert.equal(database.users.find((user) => user.id === 'u_alice').telegramId, '200');
   assert.equal(database.users.some((user) => user.telegramId === '999'), false);
   assert.equal(database.settings.teamChatId, '-100500');

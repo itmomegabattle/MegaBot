@@ -83,6 +83,8 @@ try {
     cwd: repoRoot,
     env: {
       ...process.env,
+      HTTP_PROXY: '',
+      HTTPS_PROXY: '',
       NODE_ENV: 'production',
       ALLOW_LOCAL_PREVIEW: 'false',
       PORT: String(appPort),
@@ -150,6 +152,8 @@ try {
       cwd: repoRoot,
       env: {
         ...process.env,
+        HTTP_PROXY: '',
+        HTTPS_PROXY: '',
         TELEGRAM_BOT_TOKEN: 'transport-test-token',
         TELEGRAM_API_BASE: `http://127.0.0.1:${telegramPort}`,
         TELEGRAM_WEBHOOK_SECRET: webhookSecret,
@@ -162,7 +166,7 @@ try {
   const setWebhookCall = telegramCalls.find((call) => call.path.endsWith('/setWebhook'));
   assert.equal(setWebhookCall.body.url, 'https://example.com/api/telegram-webhook');
   assert.equal(setWebhookCall.body.secret_token, webhookSecret);
-  assert.deepEqual(setWebhookCall.body.allowed_updates, ['message', 'callback_query', 'chat_member', 'my_chat_member']);
+  assert.deepEqual(setWebhookCall.body.allowed_updates, ['message', 'callback_query', 'chat_member', 'my_chat_member', 'widget_query']);
   assert.equal(serverErrors, '');
   const closed = new Promise(resolve => appProcess.once('close', resolve));
   appProcess.kill();

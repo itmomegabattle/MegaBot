@@ -1,4 +1,4 @@
-export type UserRole = 'admin' | 'organizer' | 'faculty_responsible' | 'faculty_helper';
+export type UserRole = 'admin' | 'organizer' | 'faculty_responsible' | 'faculty_helper' | 'blocked';
 
 export interface User {
   id: string;
@@ -9,6 +9,9 @@ export interface User {
   avatarDataUrl?: string;
   birthday?: string;
   telegramId?: string;
+  telegramInviteHash?: string;
+  telegramInviteExpiresAt?: string;
+  telegramInviteVersion?: number;
   registered?: boolean;
   telegramConnected?: boolean;
   competencies?: string[];
@@ -37,6 +40,7 @@ export type MeetingRsvp = 'yes' | 'no';
 
 export interface Meeting {
   id: string;
+  version?: number;
   title: string;
   kind?: MeetingKind;
   eventId?: string;
@@ -95,6 +99,7 @@ export interface TaskReminder {
 }
 
 export interface Task {
+  facultyWorkflow?: import('./facultyTaskWorkflow.js').FacultyTaskWorkflow;
   id: string;
   version?: number;
   title: string;
@@ -127,6 +132,82 @@ export interface Faculty {
   name: string;
 }
 
+export interface FacultyRole {
+  id: string;
+  label: string;
+  active: boolean;
+  version: number;
+}
+
+export interface FacultyApplication {
+  id: string;
+  telegramId: string;
+  username?: string;
+  realName?: string;
+  facultyId?: string;
+  primaryRoleId?: string;
+  status: 'draft' | 'pending' | 'approved' | 'rejected' | 'cancelled';
+  step: 'name' | 'faculty' | 'role' | 'confirm';
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string;
+  history: Array<{
+    action: 'start' | 'edit' | 'submit' | 'approve' | 'reject' | 'cancel';
+    actorId: string;
+    at: string;
+    version: number;
+    reason?: string;
+  }>;
+  decision?: { actorId: string; at: string; reason?: string; userId?: string };
+}
+
+export interface FacultyAccess {
+  userId: string;
+  facultyId: string;
+  roleIds: string[];
+  primaryRoleId: string;
+  status: 'approved' | 'revoked';
+  source: 'legacy-audit' | 'admin';
+  version: number;
+  decidedBy: string;
+  decidedAt: string;
+}
+
+export interface FacultyAccessChange {
+  id: string;
+  userId: string;
+  facultyId: string;
+  primaryRoleId: string;
+  baseAccessHash: string;
+  status: 'pending' | 'cancelled' | 'approved' | 'rejected';
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+  decision?: { actorId: string; at: string; reason?: string; roleIds?: string[] };
+}
+
+export interface FacultyModule {
+  version: 1;
+  roleCatalog: FacultyRole[];
+  applications: FacultyApplication[];
+  accessByUser: Record<string, FacultyAccess>;
+  accessChanges?: FacultyAccessChange[];
+  taskBatches?: FacultyTaskBatch[];
+}
+
+export type FacultyTaskSelector = { faculties: 'all' | string[]; audience: 'all' | 'roles' | 'responsible'; roleIds?: string[]; userIds?: string[] };
+export interface FacultyTaskBatch {
+  id: string;
+  createdBy: string;
+  createdAt: string;
+  fingerprint: string;
+  membershipVersions: Record<string, number>;
+  selector: FacultyTaskSelector;
+  targets: Record<string, string[]>;
+  taskIds: Record<string, string>;
+}
+
 export interface BotMessage {
   id: string;
   userId: string;
@@ -150,6 +231,7 @@ export interface SimulationState {
   tasks: Task[];
   messages: Record<string, BotMessage[]>;
   settings?: {
+    facultyModule?: FacultyModule;
     teamChatId?: string;
     teamImportantThreadId?: number;
     availabilityWeekCount?: number;
@@ -177,9 +259,12 @@ export interface SimulationState {
       overloaded: boolean;
       oldestPendingAt?: string;
     };
+    telegramInbox?: TelegramInboxEntry[];
+    telegramInboxStoreId?: string;
+    clickerPlayers?: Record<string, import('./clicker.js').ClickerPlayer>;
+    clickerBoard?: import('./clicker.js').ClickerBoard;
     timerChannels?: import('./channelTimers.js').TimerChannel[];
     channelTimers?: import('./channelTimers.js').ChannelTimer[];
-    telegramInbox?: TelegramInboxEntry[];
     databaseRevision?: number;
     idempotencyRecords?: Array<{
       key: string;
@@ -204,6 +289,7 @@ export interface NotificationDelivery {
   recipientId?: string;
   chatId: string;
   text: string;
+  richHtml?: string;
   replyMarkup?: Record<string, unknown>;
   messageThreadId?: number;
   disableNotification?: boolean;
@@ -220,6 +306,10 @@ export interface NotificationDelivery {
   lastErrorMessage?: string;
   telegramMessageId?: number;
   sentAt?: string;
+  telegramDeletedAt?: string;
+  telegramDeleteRetryAt?: string;
+  telegramDeleteAbandonedAt?: string;
+  telegramDeleteErrorCode?: string;
   updatedAt: string;
 }
 

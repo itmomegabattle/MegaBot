@@ -3,7 +3,7 @@ import React, { useEffect, useRef } from 'react';
 type NoticeVariant = 'info' | 'success' | 'warning' | 'error';
 
 const noticeClasses: Record<NoticeVariant, string> = {
-  info: 'border-blue-100 bg-blue-50 text-blue-900',
+  info: 'border-blue-100 bg-blue-50 text-[var(--mega-ink)]',
   success: 'border-emerald-100 bg-emerald-50 text-emerald-800',
   warning: 'border-amber-100 bg-amber-50 text-amber-900',
   error: 'border-rose-100 bg-rose-50 text-rose-800',

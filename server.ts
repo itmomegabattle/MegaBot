@@ -1,7 +1,6 @@
-import { renderRichMeetingNotification } from './src/telegramRichMeetings.js';
-import { renderRichTaskNotification } from './src/telegramRichTasks.js';
-import { richChatTable } from './src/telegramRichChat.js';
-﻿import { channelFromMembership, knownTimerChannels, readChannelTimerDraft, renderChannelTimer, type ChannelTimer, type TimerChannel } from './src/channelTimers.js';
+import { applyClickerDaily, applyClickerQuery, clickerBoard, clickerBoardPage, clickerCheckpoint, clickerDay } from './src/clicker.js';
+import { rankedClickerWidget } from './src/rankedClickerWidget.js';
+import { channelFromMembership, knownTimerChannels, readChannelTimerDraft, renderChannelTimer, type ChannelTimer, type TimerChannel } from './src/channelTimers.js';
 import dotenv from 'dotenv';
 dotenv.config();
 
@@ -9,8 +8,9 @@ import express from 'express';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import { sessionSubject, type SessionSubject } from './src/sessionSubject.js';
 import { ProxyAgent } from 'undici';
-import { SimulationState, User, Availability, Meeting, Task, BotMessage, Faculty, TaskReminder, WorkEvent, NotificationDelivery } from './src/types.js';
+import { SimulationState, User, Availability, Meeting, Task, BotMessage, Faculty, TaskReminder, WorkEvent, NotificationDelivery, FacultyAccessChange } from './src/types.js';
 import { isAvailabilityReminderTime, millisecondsUntilNextWholeHour, moscowClock } from './src/reminderSchedule.js';
 import {
   buildUserMappingReport,
@@ -29,6 +29,21 @@ import {
   googleSheetsDatabaseConfigFromEnv,
   importStateFromGoogleSheetsDatabase,
 } from './src/googleSheetsDatabase.js';
+import { consumeTelegramInviteHash, findUserByTelegramIdentity, issueTelegramInvite, mergeTelegramIdentityUsers, TelegramIdentityError } from './src/telegramIdentity.js';
+import { StorageFormatError } from './src/facultyModule.js';
+import { applyFacultyCommand, FacultyCommandError, type FacultyCommand } from './src/facultyRegistration.js';
+import { facultyRegistrationQueue } from './src/facultyRegistrationQueue.js';
+import { isFacultyRegistrationUpdate, preserveFacultyRegistrationOnStaleSave, processFacultyRegistrationUpdate } from './src/facultyRegistrationBot.js';
+import { canReadFacultyTask, canReadFacultyTasks, userScope } from './src/userAccess.js';
+import { applyFacultyTaskCommand, applyFacultyTaskComment, facultyTaskListView, facultyTaskDiscussionView, facultyTaskWorkflowView, FacultyTaskCommandError, preserveFacultyTaskWorkflowsOnStaleSave, type FacultyTaskCommand } from './src/facultyTaskWorkflow.js';
+import { previewFacultyTaskBatch, createFacultyTaskBatch, facultyTaskBatchStatus } from './src/facultyTaskBatches.js';
+import { coreFacultyTaskListView, coreFacultyTaskDetailView, coreFacultyTaskCalendarView } from './src/facultyTaskQuery.js';
+import { canDeliverFacultyTaskNotification, facultyTaskNotificationText, readFacultyTaskNotificationContext, facultyTaskNotificationCapacity, facultyTaskNoticeCleanup } from './src/facultyTaskNotifications.js';
+import { renderRichTeamNotification } from './src/telegramRichTeam.js';
+import { renderLegacyRichMeeting, renderRichMeeting } from './src/telegramRichMeetings.js';
+import { richChatTable } from './src/telegramRichChat.js';
+import { renderRichTaskNotification } from './src/telegramRichTasks.js';
+import { createFacultyTaskBotContext, applyFacultyTaskBotContext, assertFacultyTaskBotContext, beginFacultyTaskBotDraft, saveFacultyTaskBotDraft, cancelFacultyTaskBotDraft, commitFacultyTaskBotDraft, type FacultyTaskBotContext } from './src/facultyTaskBot.js';
 import { mergePrimarySheetAvailability, sanitizeSimulationState } from './src/stateMaintenance.js';
 import { alignAvailabilityToWeek, filterSlotsByAvailabilityConfig, normalizeAvailabilityConfig } from './src/availabilityConfig.js';
 import { AvailabilityWeekConflictError, AvailabilityWeekRangeError, replaceAvailabilityWeek } from './src/availabilityWeekMutation.js';
@@ -36,7 +51,8 @@ import { birthdayParts, deliverBirthdayReminders } from './src/birthdayGift.js';
 import { meetingDurationError, meetingKindText, normalizeMeetingKind } from './src/meetingKind.js';
 import { meetingPhase, meetingStartTimestamp } from './src/meetingLifecycle.js';
 import { meetingRsvpFor, normalizedMeetingRsvps, setMeetingRsvp } from './src/meetingRsvp.js';
-import { completeTaskCommand, releaseTaskCommand, TaskCommandError } from './src/taskCommands.js';
+import { assertLegacyTaskArchive, assertLegacyTaskCommand, completeTaskCommand, releaseTaskCommand, TaskCommandError } from './src/taskCommands.js';
+import { acknowledgeTaskReminders, canDeliverTaskReminder, readTaskReminderContext, taskReminderContext, taskReminderDeliveryKey, type TaskReminderContext } from './src/taskReminderPolicy.js';
 import { meetingScheduleError } from './src/meetingScheduling.js';
 import { chatNavigationTarget } from './src/chatNavigation.js';
 import {
@@ -53,7 +69,9 @@ import {
   failTelegramInboxEntry,
   recordTelegramUpdates,
 } from './src/telegramInbox.js';
-import { deactivateUser, findOrphanUserReferences, isUserActive } from './src/userLifecycle.js';
+import { openTelegramInboxStore } from './src/telegramInboxStore.js';
+import type { TelegramInboxEntry } from './src/types.js';
+import { deactivateUser, findOrphanUserReferences, isUserActive, purgeCoreUser, restoreCoreUser } from './src/userLifecycle.js';
 import {
   activeCoreTeamUsers,
   resolveMeetingAudienceUsers,
@@ -135,6 +153,7 @@ const CHAT_PANEL_FILE = process.env.CHAT_PANEL_FILE
     ? path.join(process.cwd(), 'chat-panels.json')
     : `${DB_FILE}.chat-panels.json`;
 let databaseStateCache: SimulationState | null = null;
+let lastCorePurgeRevision = 0;
 let pendingDatabaseSheetsState: SimulationState | null = null;
 let databaseSheetsFlushTimer: NodeJS.Timeout | null = null;
 let databaseSheetsFlushPromise: Promise<void> | null = null;
@@ -162,7 +181,9 @@ const SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
 type StoredSession = {
   tokenHash: string;
-  userId: string;
+  subject?: 'member' | 'onboarding';
+  userId?: string;
+  telegramId?: string;
   createdAt: number;
   expiresAt: number;
 };
@@ -172,7 +193,8 @@ let sessionStoreCache: StoredSession[] | null = null;
 const PRODUCTION_WEBAPP_URL = 'https://megaorgiabot.ru';
 const TEMPORARY_TUNNEL_HOST = /(?:^|\.)(?:loca\.lt|localtunnel\.me|lhr\.life|ngrok(?:-free)?\.(?:app|io)|trycloudflare\.com)$/i;
 const SELF_ACTOR_USER_ID_PATHS = new Set(['/availability', '/task/claim', '/task/release']);
-const FACULTY_SESSION_PATHS = new Set(['/auth/logout', '/faculty/me', '/faculty/my-tasks']);
+const FACULTY_SESSION_ROUTES = new Set(['POST /auth/logout', 'GET /auth/me', 'GET /faculty/me', 'PATCH /faculty/me', 'GET /faculty/my-tasks', 'GET /faculty/catalog', 'GET /faculty/access-changes', 'POST /faculty/access-change', 'POST /faculty/access-change/cancel']);
+const ONBOARDING_SESSION_ROUTES = new Set(['POST /auth/logout', 'GET /auth/me', 'GET /faculty/catalog', 'GET /faculty/registration']);
 const IDEMPOTENT_CREATE_PATHS = new Set([
   '/user/add', '/faculty/user/add', '/faculty/task/create', '/meeting', '/task/create', '/team/broadcast',
 ]);
@@ -268,6 +290,8 @@ function revisionedWebAppUrl(value: string) {
   return url.toString();
 }
 
+const WEB_APP_MENU_LABEL = 'Открыть';
+
 function configuredWebAppUrl() {
   if (resolvedWebAppUrl !== undefined) return resolvedWebAppUrl;
   const configured = String(process.env.WEBAPP_URL || '').trim().replace(/\/$/, '');
@@ -346,6 +370,8 @@ function clientUser(user: User, viewer: User): User {
     ...(user.avatarDataUrl ? { avatarDataUrl: user.avatarDataUrl } : {}),
     birthday: isAdmin || isSelf ? user.birthday || '' : birthdayDayMonth(user.birthday),
     registered: Boolean(user.registered),
+    telegramConnected: Boolean(user.telegramId),
+    ...(isAdmin ? { telegramInviteVersion: user.telegramInviteVersion || 0, telegramInviteExpiresAt: user.telegramInviteExpiresAt } : {}),
     competencies: [...(user.competencies || [])],
     primaryCompetency: user.primaryCompetency || '',
     facultyId: user.facultyId || '',
@@ -455,9 +481,10 @@ function coreClientState(state: SimulationState, viewer: User): SimulationState 
   };
 }
 
-function facultyTaskClientView(task: Task, viewerId: string): Task {
+function facultyTaskClientView(task: Task, viewerId: string): Task & { workflowPhase?: string } {
   return {
     id: task.id,
+    workflowPhase: task.facultyWorkflow?.phase,
     version: task.version,
     title: task.title,
     description: task.description,
@@ -483,27 +510,17 @@ function facultyTaskClientView(task: Task, viewerId: string): Task {
   };
 }
 
-function findUserByTelegramIdentity(state: SimulationState, telegramId: string | number, username?: string) {
-  const id = String(telegramId);
-  const normalizedUsername = (username || '').replace(/^@/, '').toLowerCase();
-  const usersByTelegramId = state.users.filter((user) => isUserActive(user) && user.telegramId === id);
-  if (usersByTelegramId.length === 1) return usersByTelegramId[0];
-  if (usersByTelegramId.length > 1) return undefined;
-  if (!normalizedUsername) return undefined;
-  const usersByUsername = state.users.filter((user) => (
-    isUserActive(user)
-    &&
-    !user.telegramId
-    && user.username.replace(/^@/, '').toLowerCase() === normalizedUsername
-  ));
-  return usersByUsername.length === 1 ? usersByUsername[0] : undefined;
-}
-
 function ensureEnvAdminUser(state: SimulationState, telegramId: string | number, username?: string, realName?: string) {
   if (!isEnvAdmin(telegramId)) return undefined;
   const id = String(telegramId);
   const normalizedUsername = username ? `@${username.replace(/^@/, '')}` : `@tg${id}`;
-  let user = findUserByTelegramIdentity(state, id, username);
+  let user = findUserByTelegramIdentity(state, id);
+  // Only the explicit numeric environment allowlist can bootstrap an unbound owner.
+  if (!user && !state.users.some((candidate) => candidate.telegramId === id)) {
+    const candidates = state.users.filter((candidate) => isUserActive(candidate) && candidate.role === 'admin'
+      && !candidate.telegramId && candidate.username.toLowerCase() === normalizedUsername.toLowerCase());
+    if (candidates.length === 1) user = candidates[0];
+  }
 
   if (!user) {
     if (state.users.some((candidate) => candidate.telegramId === id)) return undefined;
@@ -615,7 +632,7 @@ function loadSessionStore() {
         item && typeof item === 'object'
         && typeof (item as StoredSession).tokenHash === 'string'
         && /^[a-f0-9]{64}$/.test((item as StoredSession).tokenHash)
-        && typeof (item as StoredSession).userId === 'string'
+        && sessionSubject(item)
         && Number.isSafeInteger((item as StoredSession).createdAt)
         && Number.isSafeInteger((item as StoredSession).expiresAt),
       ));
@@ -627,11 +644,11 @@ function loadSessionStore() {
 }
 
 function saveSessionStore(sessions: StoredSession[]) {
-  sessionStoreCache = sessions;
   const temporaryFile = `${SESSION_FILE}.${process.pid}.${crypto.randomUUID()}.tmp`;
   try {
     fs.writeFileSync(temporaryFile, JSON.stringify({ version: 1, sessions }, null, 2), { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(temporaryFile, SESSION_FILE);
+    sessionStoreCache = sessions;
   } catch (error) {
     try {
       if (fs.existsSync(temporaryFile)) fs.unlinkSync(temporaryFile);
@@ -649,15 +666,17 @@ function pruneExpiredSessions(now = Date.now()) {
   return active;
 }
 
-function createSessionToken(userId: string) {
+function createSessionToken(subject: SessionSubject) {
   const secret = process.env.SESSION_SECRET;
   if (!secret) return '';
   const sessionId = crypto.randomBytes(32).toString('base64url');
   const signature = crypto.createHmac('sha256', secret).update(sessionId).digest('base64url');
   const token = `${sessionId}.${signature}`;
   const now = Date.now();
-  const sessions = pruneExpiredSessions(now).filter((session) => session.userId !== userId);
-  sessions.push({ tokenHash: sessionTokenHash(token), userId, createdAt: now, expiresAt: now + SESSION_MAX_AGE_MS });
+  const sessions = pruneExpiredSessions(now).filter((session) => subject.subject === 'member'
+    ? session.userId !== subject.userId : session.subject !== 'onboarding' || session.telegramId !== subject.telegramId);
+  sessions.push({ ...subject, tokenHash: sessionTokenHash(token), createdAt: now,
+    expiresAt: now + (subject.subject === 'member' ? SESSION_MAX_AGE_MS : 60 * 60 * 1000) });
   saveSessionStore(sessions);
   return token;
 }
@@ -673,7 +692,8 @@ function verifySessionToken(token?: string) {
   if (!constantTimeSecretEquals(signature, expected)) return undefined;
   const tokenHash = sessionTokenHash(token);
   const session = pruneExpiredSessions().find((candidate) => candidate.tokenHash === tokenHash);
-  return session ? { userId: session.userId, tokenHash } : undefined;
+  const subject = sessionSubject(session);
+  return subject ? { ...subject, tokenHash } : undefined;
 }
 
 function revokeSessionToken(token?: string) {
@@ -807,6 +827,11 @@ function taskDurationLabel(minutes?: number) {
   return [hours ? `${hours} ч` : '', rest ? `${rest} мин` : ''].filter(Boolean).join(' ');
 }
 
+function taskReminderText(task: Task, state: SimulationState, recipient: User, scheduled: boolean) {
+  const visibleTask = isFacultyUser(recipient) ? { ...facultyTaskClientView(task, recipient.id), completedBy: task.completedBy === recipient.id ? task.completedBy : undefined } : task;
+  return `Напоминание по задаче:\n\n${taskDetailsText(visibleTask, state)}${scheduled ? `\n\nТекущий статус: ${taskStatusLabel(task.status)}` : ''}`;
+}
+
 function taskDetailsText(task: Task, state: SimulationState) {
   const creator = state.users.find((user) => user.id === task.creatorId);
   const workEvent = state.events?.find((item) => item.id === task.eventId);
@@ -836,43 +861,57 @@ function taskDetailsText(task: Task, state: SimulationState) {
   return `*${task.title}*\n\n${task.description}\n\n*Мероприятие:* ${workEvent?.name || 'без мероприятия'}\n*Блоки:* ${taskCompetencyNames(task).join(', ') || 'не указаны'}\n*Приоритет:* ${taskPriorityLabel(task.priority)}\n*Автор:* ${userMention(creator)}\n*Срок:* ${formatShortDate(task.deadline)}\n*Исполнитель:* ${executorText}${task.status === 'completed' && completedBy ? `\n*Завершил:* ${userMention(completedBy)}` : ''}${task.timeSpentMinutes ? `\n*Затрачено:* ${taskDurationLabel(task.timeSpentMinutes)}` : ''}${task.sow ? `\n\n*ТЗ:* ${task.sow}` : ''}${progressNotes.length ? `\n\n*Комментарии по работе:*\n${progressNotes.join('\n')}` : ''}${completionNotes.length ? `\n\n*Комментарий при завершении:*\n${completionNotes.join('\n')}` : ''}${task.tips?.length ? `\n\n*Подсказки:*\n${task.tips.map((tip) => `• ${tip}`).join('\n')}` : ''}`;
 }
 
-function meetingDetailsText(meeting: Meeting, state: SimulationState) {
+function meetingDetailRows(meeting: Meeting, state: SimulationState): string[][] {
   const host = state.users.find((user) => user.id === meeting.hostId);
   const workEvent = (state.events || []).find((item) => item.id === meeting.eventId);
-  const isSetup = meeting.kind === 'setup';
-  const durationMinutes = Math.round(Number(meeting.duration || 1) * 60);
-  return `*${meeting.title}*\n\n*Тип:* ${meetingKindText(meeting.kind).label}\n${isSetup ? `*Мероприятие:* ${workEvent?.name || 'не указано'}\n` : ''}*Дата:* ${formatMeetingDate(meeting.date)}\n*Время:* ${meeting.time}\n*Длительность:* ${taskDurationLabel(durationMinutes)}\n*Организатор:* ${userMention(host)}${meeting.competency ? `\n*Блок:* ${meeting.competency}` : ''}${meeting.topic ? `\n*Тема:* ${meeting.topic}` : ''}${meeting.description ? `\n*Описание:* ${meeting.description}` : ''}`;
+  return [
+    ...(meeting.kind === 'setup' ? [['Мероприятие', workEvent?.name || 'не указано']] : []),
+    ['Дата', formatMeetingDate(meeting.date)],
+    ['Время', meeting.time],
+    ['Длительность', taskDurationLabel(Math.round(Number(meeting.duration || 1) * 60))],
+    ['Организатор', userMention(host)],
+  ];
 }
 
-function meetingUpdateText(before: Meeting, after: Meeting, state: SimulationState) {
-  const changes: string[] = [];
+function meetingDetailsText(meeting: Meeting, state: SimulationState) {
+  return `*${meeting.title}*\n\n${meetingDetailLines(meeting, meetingDetailRows(meeting, state))}`;
+}
+
+function meetingDetailLines(meeting: Meeting, rows: string[][]) {
+  return `*Тип:* ${meetingKindText(meeting.kind).label}\n${rows.map(([label, value]) => `*${label}:* ${value}`).join('\n')}`
+    + (meeting.competency ? `\n*Блок:* ${meeting.competency}` : '')
+    + (meeting.topic ? `\n*Тема:* ${meeting.topic}` : '')
+    + (meeting.description ? `\n*Описание:* ${meeting.description}` : '');
+}
+
+function meetingChanges(before: Meeting, after: Meeting, state: SimulationState) {
+  const changes: string[][] = [];
   const value = (input?: string) => String(input || '').trim() || 'не указано';
   const participantKey = (meeting: Meeting) => meeting.audiencePolicy === 'snapshot'
     ? [...(meeting.audienceUserIds || [])].sort().join('|')
     : meeting.participants === 'all'
       ? 'all'
       : [...meeting.participants].sort().join('|');
-  if (before.title !== after.title) changes.push(`❗Название: ${value(before.title)} → ${value(after.title)}`);
-  if ((before.kind || 'meeting') !== (after.kind || 'meeting')) changes.push(`❗Тип: ${meetingKindText(before.kind).label} → ${meetingKindText(after.kind).label}`);
+  if (before.title !== after.title) changes.push(['Название', `${value(before.title)} → ${value(after.title)}`]);
+  if ((before.kind || 'meeting') !== (after.kind || 'meeting')) changes.push(['Тип', `${meetingKindText(before.kind).label} → ${meetingKindText(after.kind).label}`]);
   if (value(before.eventId) !== value(after.eventId)) {
     const beforeEvent = state.events?.find((item) => item.id === before.eventId)?.name;
     const afterEvent = state.events?.find((item) => item.id === after.eventId)?.name;
-    changes.push(`❗Мероприятие: ${value(beforeEvent)} → ${value(afterEvent)}`);
+    changes.push(['Мероприятие', `${value(beforeEvent)} → ${value(afterEvent)}`]);
   }
-  if (before.date !== after.date) changes.push(`❗Дата: ${formatMeetingDate(before.date)} → ${formatMeetingDate(after.date)}`);
-  if (before.time !== after.time) changes.push(`❗Время: ${value(before.time)} → ${value(after.time)}`);
+  if (before.date !== after.date) changes.push(['Дата', `${formatMeetingDate(before.date)} → ${formatMeetingDate(after.date)}`]);
+  if (before.time !== after.time) changes.push(['Время', `${value(before.time)} → ${value(after.time)}`]);
   if (Number(before.duration || 1) !== Number(after.duration || 1)) {
-    changes.push(`❗Длительность: ${taskDurationLabel(Math.round(Number(before.duration || 1) * 60))} → ${taskDurationLabel(Math.round(Number(after.duration || 1) * 60))}`);
+    changes.push(['Длительность', `${taskDurationLabel(Math.round(Number(before.duration || 1) * 60))} → ${taskDurationLabel(Math.round(Number(after.duration || 1) * 60))}`]);
   }
-  if (before.type !== after.type) changes.push('❗Формат встречи изменён');
-  if (participantKey(before) !== participantKey(after)) changes.push('❗Состав приглашённых изменён');
-  if (value(before.competency) !== value(after.competency)) changes.push(`❗Блок: ${value(before.competency)} → ${value(after.competency)}`);
-  if (value(before.topic) !== value(after.topic)) changes.push(`❗Тема: ${value(before.topic)} → ${value(after.topic)}`);
+  if (before.type !== after.type) changes.push(['Формат встречи', 'Изменён']);
+  if (participantKey(before) !== participantKey(after)) changes.push(['Состав приглашённых', 'Изменён']);
+  if (value(before.competency) !== value(after.competency)) changes.push(['Блок', `${value(before.competency)} → ${value(after.competency)}`]);
+  if (value(before.topic) !== value(after.topic)) changes.push(['Тема', `${value(before.topic)} → ${value(after.topic)}`]);
   if (value(before.description) !== value(after.description)) {
-    changes.push(`❗Описание:\nБыло: ${value(before.description)}\nСтало: ${value(after.description)}`);
+    changes.push(['Описание', `Было: ${value(before.description)}\nСтало: ${value(after.description)}`]);
   }
-  const details = meetingDetailsText(after, state).replace(/^\*[^\n]+\*\n\n/, '');
-  return `${meetingKindText(after.kind).updated}: *${after.title}*\n${details}\n\n*Что изменилось:*\n${changes.join('\n')}`;
+  return changes;
 }
 
 function meetingRsvpButtons(meeting: Meeting, userId: string) {
@@ -1081,7 +1120,7 @@ function parseFacultyTaskStatus(text: string): Task['status'] | null {
   return null;
 }
 
-function loadDatabase(): SimulationState {
+export function loadDatabase(): SimulationState {
   if (databaseStateCache) {
     if (databaseStateCache.settings?.availabilityWeekStart !== currentWeekStartIso()) {
       saveDatabase(structuredClone(databaseStateCache));
@@ -1114,20 +1153,38 @@ function loadDatabase(): SimulationState {
   return structuredClone(databaseStateCache);
 }
 
-function saveDatabase(state: SimulationState, options: { changedMeetingIds?: Iterable<string> } = {}) {
-  const previousCache = databaseStateCache ? structuredClone(databaseStateCache) : null;
+function saveDatabase(state: SimulationState, options: { changedMeetingIds?: Iterable<string>; purgedUserId?: string } = {}) {
+  const incomingRevision = Math.max(0, Number(state.settings?.databaseRevision || 0));
+  // An async caller holding a pre-purge snapshot could restore deleted references.
+  if (incomingRevision < lastCorePurgeRevision) return false;
+  // Sheets commits keep the old cache until the recovery journal succeeds;
+  // only the local-file path needs a rollback copy (including bootstrap aliases).
+  const previousCache = !DATABASE_SHEETS_CONFIG?.enabled && databaseStateCache ? structuredClone(databaseStateCache) : null;
   const cleanState = sanitizeSimulationState(state);
+  if (databaseStateCache) {
+    const currentUsers = options.purgedUserId
+      ? databaseStateCache.users.filter(user => user.id !== options.purgedUserId)
+      : databaseStateCache.users;
+    cleanState.users = mergeTelegramIdentityUsers(currentUsers, cleanState.users);
+  }
+  cleanState.settings ||= {};
+  const currentRevision = Math.max(0, Number(databaseStateCache?.settings?.databaseRevision || 0));
+  if (databaseStateCache && currentRevision > incomingRevision) {
+    preserveFacultyRegistrationOnStaleSave(databaseStateCache, cleanState);
+    cleanState.settings.clickerPlayers = databaseStateCache.settings?.clickerPlayers;
+    cleanState.settings.clickerBoard = databaseStateCache.settings?.clickerBoard;
+    cleanState.settings.timerChannels = databaseStateCache.settings?.timerChannels;
+    cleanState.settings.channelTimers = databaseStateCache.settings?.channelTimers;
+  }
+  if (databaseStateCache) preserveFacultyTaskWorkflowsOnStaleSave(databaseStateCache, cleanState);
   const orphanReferences = findOrphanUserReferences(cleanState);
   if (orphanReferences.length) {
     console.error('Database contains orphan user references:', JSON.stringify(orphanReferences));
   }
+  cleanState.settings.databaseRevision = Math.max(incomingRevision, currentRevision) + 1;
   if (DATABASE_SHEETS_CONFIG?.enabled) {
     cleanState.settings ||= {};
-    const incomingRevision = Math.max(0, Number(cleanState.settings.databaseRevision || 0));
-    const currentRevision = Math.max(0, Number(databaseStateCache?.settings?.databaseRevision || 0));
     if (databaseStateCache && currentRevision > incomingRevision) {
-      cleanState.settings.timerChannels = databaseStateCache.settings?.timerChannels;
-      cleanState.settings.channelTimers = databaseStateCache.settings?.channelTimers;
       // Async requests may save stale clones after another request has committed.
       // Preserve every meeting except the records explicitly changed by this save.
       const changedMeetingIds = new Set(options.changedMeetingIds || []);
@@ -1143,7 +1200,6 @@ function saveDatabase(state: SimulationState, options: { changedMeetingIds?: Ite
       });
       cleanState.meetings = mergedMeetings;
     }
-    cleanState.settings.databaseRevision = Math.max(incomingRevision, currentRevision) + 1;
     try {
       writeDatabaseRecoveryRecord(DATABASE_RECOVERY_DIRECTORY, cleanState, DATABASE_RECOVERY_RETENTION);
       runtimeOperations.lastPersistenceSuccessAt = new Date().toISOString();
@@ -1295,7 +1351,7 @@ function idArrayFieldError(value: unknown, maximumItems = 100) {
   return '';
 }
 
-function mutateDatabaseAtomically<T>(mutation: (state: SimulationState) => T) {
+export function mutateDatabaseAtomically<T>(mutation: (state: SimulationState) => T) {
   // The callback must stay synchronous. Node executes this load/mutate/save
   // section without interleaving another request; network work belongs after it.
   const state = loadDatabase();
@@ -1306,7 +1362,15 @@ function mutateDatabaseAtomically<T>(mutation: (state: SimulationState) => T) {
   return { state, value };
 }
 
+// Module access for isolated integration runners; no network endpoint is exposed.
+export let runTaskRemindersOnce: () => Promise<void>;
+export { applyFacultyTaskCommand };
+export let flushTaskNotificationOutbox: () => Promise<void>;
+
 function databaseMutationErrorResponse(res: express.Response, error: unknown) {
+  if (error instanceof TaskCommandError) {
+    return res.status(409).json({ error: error.message, message: error.message, code: error.code });
+  }
   if (error instanceof DatabaseMutationError) {
     return res.status(error.status).json({
       error: error.message,
@@ -1316,6 +1380,16 @@ function databaseMutationErrorResponse(res: express.Response, error: unknown) {
     });
   }
   throw error;
+}
+
+function rejectReviewedTaskMutation(res: express.Response, task: Task) {
+  try {
+    assertLegacyTaskCommand(task);
+    return false;
+  } catch (error) {
+    databaseMutationErrorResponse(res, error);
+    return true;
+  }
 }
 
 function scheduleDatabaseSheetsSnapshot(state: SimulationState, delayMs = 500) {
@@ -1397,6 +1471,8 @@ async function hydrateDatabaseFromGoogleSheets() {
       }
       return;
     } catch (error) {
+      // A newer/invalid complete format must not be overwritten from an older recovery point.
+      if (error instanceof StorageFormatError) throw error;
       lastError = error;
       if (attempt === 6) break;
       const retryDelayMs = attempt * 1_000;
@@ -1457,6 +1533,46 @@ async function startServer() {
     throw new Error('SESSION_SECRET must be independent from the Telegram bot token');
   }
   await hydrateDatabaseFromGoogleSheets();
+  const inboxPath = process.env.TELEGRAM_INBOX_SQLITE_PATH?.trim();
+  const currentInboxSettings = (databaseStateCache || loadDatabase()).settings;
+  const inboxStoreId = currentInboxSettings?.telegramInboxStoreId;
+  const exportInbox = process.env.TELEGRAM_INBOX_SQLITE_EXPORT_ONLY === 'true';
+  const importInbox = process.env.TELEGRAM_INBOX_SQLITE_IMPORT_ONLY === 'true';
+  if (importInbox && (exportInbox || !inboxPath)) throw new Error('Offline SQLite import requires its own inbox path');
+  if (inboxStoreId && (!inboxPath || !fs.existsSync(inboxPath))) {
+    throw new Error('Telegram inbox SQLite file is required by the durable database');
+  }
+  if (exportInbox && !inboxStoreId) throw new Error('Durable database has no active SQLite inbox');
+  if (inboxPath && !inboxStoreId && fs.existsSync(inboxPath)) {
+    throw new Error('Use a fresh SQLite inbox path when switching from the legacy queue');
+  }
+  const inboxStore = inboxPath ? openTelegramInboxStore(
+    inboxPath, inboxStoreId ? [] : currentInboxSettings?.telegramInbox || [],
+  ) : undefined;
+  if (inboxStoreId && inboxStore?.id !== inboxStoreId) throw new Error('Telegram inbox SQLite file does not match the durable database');
+  if (exportInbox && inboxStore) {
+    const entries = inboxStore.entries();
+    mutateDatabaseAtomically((state) => {
+      state.settings ||= {};
+      state.settings.telegramInbox = entries;
+      delete state.settings.telegramInboxStoreId;
+    });
+    inboxStore.close();
+    console.log('SQLite Telegram inbox exported to durable state:', entries.length);
+    process.exit(0);
+  }
+  if (inboxStore && !inboxStoreId) {
+    mutateDatabaseAtomically((state) => {
+      state.settings ||= {};
+      state.settings.telegramInboxStoreId = inboxStore.id;
+      state.settings.telegramInbox = [];
+    });
+  }
+  if (importInbox && inboxStore) {
+    inboxStore.close();
+    console.log('SQLite Telegram inbox imported and durable state updated');
+    process.exit(0);
+  }
   pruneExpiredAvailabilityWeeks();
   const app = express();
   app.set('trust proxy', 'loopback');
@@ -1593,12 +1709,13 @@ async function startServer() {
     res.status(readiness.ready ? 200 : 503).json({ ok: readiness.ready, ...readiness });
   });
   app.use('/api', (req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
     const publicPaths = new Set([
       '/user/get-or-create',
       '/telegram-webhook',
       '/integrations/google-sheets/webhook',
     ]);
-    if (publicPaths.has(req.path)) return next();
+    if (req.method === 'POST' && publicPaths.has(req.path)) return next();
 
     if (process.env.NODE_ENV !== 'production') {
       return next();
@@ -1606,12 +1723,24 @@ async function startServer() {
 
     const state = loadDatabase();
     const verifiedSession = verifySessionToken(cookieValue(req.headers.cookie, 'megabot_session'));
-    const authUser = state.users.find((user) => user.id === verifiedSession?.userId && user.registered && isUserActive(user));
-    if (!authUser) {
+    if (verifiedSession?.subject === 'onboarding') {
+      if (!state.settings?.facultyModule || state.users.some(user => user.telegramId === verifiedSession.telegramId)) {
+        return res.status(401).json({ error: 'Подтверди вход через Telegram заново.' });
+      }
+      if (!ONBOARDING_SESSION_ROUTES.has(`${req.method} ${req.path}`)) return res.status(403).json({ error: 'Доступна только регистрация участника факультета.' });
+      if (req.method === 'POST' && !isAllowedMutationOrigin(req)) return res.status(403).json({ error: 'Неверный источник запроса.' });
+      (req as express.Request & { onboardingTelegramId?: string }).onboardingTelegramId = verifiedSession.telegramId;
+      return next();
+    }
+    const authUser = verifiedSession?.subject === 'member'
+      ? state.users.find((user) => user.id === verifiedSession.userId && user.registered && isUserActive(user)) : undefined;
+    if (!authUser || !userScope(authUser)) {
       return res.status(401).json({ error: 'Открой Mini App кнопкой в Telegram, чтобы подтвердить доступ.' });
     }
     (req as express.Request & { authUserId?: string }).authUserId = authUser.id;
-    if (isFacultyUser(authUser) && !FACULTY_SESSION_PATHS.has(req.path)) {
+    const facultyTaskDetailRead = req.method === 'GET' && /^\/faculty\/tasks\/[^/]+(?:\/(?:workflow|discussion))?$/.test(req.path);
+    const facultyTaskAction = req.method === 'POST' && /^\/faculty\/tasks\/[^/]+\/(?:action|comment)$/.test(req.path);
+    if (userScope(authUser) === 'faculty' && !FACULTY_SESSION_ROUTES.has(`${req.method} ${req.path}`) && !facultyTaskDetailRead && !facultyTaskAction) {
       return res.status(403).json({ error: 'Для этой роли Mini App недоступен. Используйте назначенные задачи в чате с ботом.' });
     }
     if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && !isAllowedMutationOrigin(req)) {
@@ -1718,6 +1847,18 @@ async function startServer() {
       return res.status(502).json({ error: error.message || 'Не удалось открыть лог задач' });
     }
   });
+  async function denyReviewedTaskMutation(task: Task, chatId: number, user: User, callbackId?: string) {
+    try {
+      assertLegacyTaskCommand(task);
+      return false;
+    } catch (error) {
+      if (!(error instanceof TaskCommandError)) throw error;
+      chatSessions.delete(String(chatId));
+      if (callbackId) await answerCallback(callbackId, 'Открой карточку задачи в приложении');
+      await sendTaskTelegramKeyboard(chatId, error.message, isFacultyUser(user) ? [['Мои задачи', 'Помощь']] : [['Управлять задачами'], ['Меню']], false, user);
+      return true;
+    }
+  }
   const chatSessions = new Map<string, {
     flow: string;
     meetingKind?: 'general' | 'competency';
@@ -1746,6 +1887,9 @@ async function startServer() {
     taskAssigneeIds?: string[];
     completionTaskId?: string;
     completionTimeMinutes?: number;
+    workflowContext?: FacultyTaskBotContext;
+    workflowDraftVersion?: number;
+    workflowDraftStep?: 'text' | 'link' | 'reason' | 'confirm';
   }>();
   type StoredSlotDraft = {
     userId: string;
@@ -1950,10 +2094,11 @@ async function startServer() {
   // API Routes
 
   // Return only the client DTO allowed for the authenticated core-team member.
-  app.get('/api/state', async (req, res) => {
+  app.get('/api/state', (req, res) => {
     if (sheetsConfig) {
-      try { await reconcileAvailabilityFromPrimarySheet(sheetAvailabilityPullMinIntervalMs); }
-      catch (error: any) { console.error('Google Sheets on-read reconciliation failed:', error.message || error); }
+      // Serve the saved state while Sheets refreshes for subsequent reads.
+      void reconcileAvailabilityFromPrimarySheet(sheetAvailabilityPullMinIntervalMs)
+        .catch((error: any) => console.error('Google Sheets on-read reconciliation failed:', error.message || error));
     }
     const state = loadDatabase();
     const authUserId = (req as express.Request & { authUserId?: string }).authUserId;
@@ -2045,7 +2190,7 @@ async function startServer() {
   function timerPanelSnapshot() {
     const { settings } = loadDatabase();
     return {
-      channels: knownTimerChannels(settings?.timerChannels || [], settings?.telegramInbox || []),
+      channels: knownTimerChannels(settings?.timerChannels || [], inboxStore?.entries() || settings?.telegramInbox || []),
       timers: (settings?.channelTimers || []).filter(timer => timer.status !== 'deleted').map(timer => (
         timer.status === 'publishing' && !timerRequests.has(timer.id)
           ? { ...timer, status: 'unknown', error: 'Проверьте, появился ли пост в канале.' } : timer
@@ -2215,7 +2360,7 @@ async function startServer() {
     }
     const nowMs = Date.now();
     const deliveries = state.settings?.notificationDeliveries || [];
-    const inbox = state.settings?.telegramInbox || [];
+    const inbox = inboxStore?.entries() || state.settings?.telegramInbox || [];
     const deliveryPending = deliveries.filter((item) => ['planned', 'sending', 'retry'].includes(item.status));
     const deliveryAttention = deliveries.filter((item) => item.status === 'failed' || item.status === 'unknown');
     const inboxPending = inbox.filter((item) => ['received', 'processing', 'retry'].includes(item.status));
@@ -2225,7 +2370,9 @@ async function startServer() {
       return timestamps.length ? Math.max(0, Math.floor((nowMs - Math.min(...timestamps)) / 1000)) : 0;
     };
     const readiness = readinessSnapshot();
+    const facultyTaskCapacity = facultyTaskNotificationCapacity(state);
     const warnings = [
+      ...(facultyTaskCapacity.warning ? [`Журнал факультетских уведомлений заполнен на ${facultyTaskCapacity.used} из ${facultyTaskCapacity.limit}. Требуется проверить запас до новых массовых назначений.`] : []),
       ...(readiness.status === 'degraded' ? ['Репликация основной базы отстаёт от durable revision.'] : []),
       ...(deliveryAttention.length ? [`Доставки требуют решения: ${deliveryAttention.length}.`] : []),
       ...(inboxFailed.length ? [`Telegram updates завершились ошибкой: ${inboxFailed.length}.`] : []),
@@ -2256,6 +2403,7 @@ async function startServer() {
           total: deliveries.length, pending: deliveryPending.length, attention: deliveryAttention.length,
           oldestPendingAgeSeconds: oldestAgeSeconds(deliveryPending.map((item) => item.intendedAt)),
           byStatus: notificationDeliverySummary(deliveries).byStatus,
+          facultyTaskCapacity,
         },
         telegramInbox: {
           total: inbox.length, pending: inboxPending.length, failed: inboxFailed.length,
@@ -2330,6 +2478,45 @@ async function startServer() {
     return res.json({ success: true, retried, summary: notificationDeliverySummary(loadDatabase().settings?.notificationDeliveries || []) });
   });
 
+  app.get('/api/auth/me', (req, res) => {
+    const state = loadDatabase();
+    const onboardingId = (req as express.Request & { onboardingTelegramId?: string }).onboardingTelegramId;
+    if (onboardingId) {
+      const application = state.settings?.facultyModule?.applications.find(item => item.telegramId === onboardingId);
+      return res.json({ scope: 'onboarding', accessState: application?.status || 'not_started',
+        application: application ? { id: application.id, version: application.version, status: application.status, step: application.step } : null,
+        serverNow: new Date().toISOString(), timeZone: PROJECT_TIME_ZONE });
+    }
+    const authUserId = (req as express.Request & { authUserId?: string }).authUserId;
+    const user = state.users.find((entry) => entry.id === authUserId);
+    const scope = user && userScope(user);
+    if (!user || !scope) return res.status(401).json({ error: 'Подтвердите вход через Telegram.' });
+    return res.json({ scope, accessState: 'legacy-active', user: clientUser(user, user), serverNow: new Date().toISOString(), timeZone: PROJECT_TIME_ZONE });
+  });
+
+  app.get('/api/faculty/catalog', (req, res) => {
+    const onboardingId = (req as express.Request & { onboardingTelegramId?: string }).onboardingTelegramId;
+    const memberId = (req as express.Request & { authUserId?: string }).authUserId;
+    if (!onboardingId && !memberId) return res.status(403).json({ error: 'Подтверди регистрацию через Telegram.' });
+    const state = loadDatabase();
+    return res.json({ faculties: (state.faculties || []).filter(item => item.id !== 'all').map(item => ({ id: item.id, name: item.name })),
+      roles: (state.settings?.facultyModule?.roleCatalog || []).filter(item => item.active).map(item => ({ id: item.id, label: item.label })) });
+  });
+
+  app.get('/api/faculty/registration', (req, res) => {
+    const onboardingId = (req as express.Request & { onboardingTelegramId?: string }).onboardingTelegramId;
+    if (!onboardingId) return res.status(403).json({ error: 'Доступна только собственная анкета регистрации.' });
+    if (Object.keys(req.query).length) return res.status(400).json({ error: 'Анкета определяется текущим входом, без параметров пользователя.' });
+    const state = loadDatabase();
+    const application = state.settings?.facultyModule?.applications.find(item => item.telegramId === onboardingId);
+    return res.json({ application: application ? {
+      id: application.id, version: application.version, status: application.status, step: application.step,
+      realName: application.realName || '', facultyId: application.facultyId || '', primaryRoleId: application.primaryRoleId || '',
+      expiresAt: application.expiresAt, expired: application.status === 'draft' && application.expiresAt <= new Date().toISOString(),
+      rejectionReason: application.status === 'rejected' ? application.decision?.reason || '' : '',
+    } : null, serverNow: new Date().toISOString(), timeZone: PROJECT_TIME_ZONE });
+  });
+
   app.get('/api/faculty/me', (req, res) => {
     const state = loadDatabase();
     const authUserId = (req as express.Request & { authUserId?: string }).authUserId;
@@ -2338,16 +2525,148 @@ async function startServer() {
     return res.json({ user: clientUser(viewer, viewer), serverNow: new Date().toISOString(), timeZone: PROJECT_TIME_ZONE });
   });
 
+  app.patch('/api/faculty/me', (req, res) => {
+    const actorId = (req as express.Request & { authUserId?: string }).authUserId;
+    const allowed = ['realName', 'expectedRealName', 'requesterId', 'creatorId', 'hostId'];
+    if (Object.keys(req.query).length || !req.body || typeof req.body !== 'object' || Array.isArray(req.body)
+      || Object.keys(req.body).some(key => !allowed.includes(key))) return res.status(400).json({ error: 'Можно изменить только ФИО своего профиля.' });
+    try {
+      const committed = mutateDatabaseAtomically(state => applyFacultyCommand(state, { kind: 'member', userId: actorId! },
+        String(req.get('Idempotency-Key') || ''), { type: 'profile.update', realName: req.body.realName, expectedRealName: req.body.expectedRealName }));
+      if (committed.value.replayed) res.setHeader('Idempotency-Replayed', 'true');
+      return res.json({ success: true });
+    } catch (error) {
+      if (error instanceof FacultyCommandError) return res.status(error.status).json({ error: error.message });
+      return databaseMutationErrorResponse(res, error);
+    }
+  });
+
+  function facultyTaskBatchResponse(req: express.Request, res: express.Response, create: boolean) {
+    const actorId = (req as express.Request & { authUserId?: string }).authUserId!;
+    const allowed = ['selector', 'task', 'requesterId', 'creatorId', 'hostId', ...(create ? ['expectedFingerprint', 'confirmEmpty'] : [])];
+    if (Object.keys(req.query).length || !req.body || typeof req.body !== 'object' || Array.isArray(req.body)
+      || Object.keys(req.body).some(key => !allowed.includes(key))) return res.status(400).json({ error: 'Неизвестное поле назначения.' });
+    try {
+      const input = { selector: req.body.selector, task: req.body.task };
+      if (!create) return res.json(previewFacultyTaskBatch(loadDatabase(), actorId, input));
+      const committed = mutateDatabaseAtomically(state => createFacultyTaskBatch(state, actorId, String(req.get('Idempotency-Key') || ''),
+        { ...input, expectedFingerprint: req.body.expectedFingerprint, ...(req.body.confirmEmpty !== undefined ? { confirmEmpty: req.body.confirmEmpty } : {}) }));
+      if (committed.value.replayed) res.setHeader('Idempotency-Replayed', 'true');
+      void flushNotificationDeliveries().catch(error => console.error('Faculty batch delivery failed:', safeOperationalError(error)));
+      return res.json({ success: true, ...committed.value.result });
+    } catch (error) {
+      if (error instanceof FacultyTaskCommandError) return res.status(error.status).json({ error: error.message });
+      return databaseMutationErrorResponse(res, error);
+    }
+  }
+  app.post('/api/mf/task-batches/preview', (req, res) => facultyTaskBatchResponse(req, res, false));
+  app.post('/api/mf/task-batches', (req, res) => facultyTaskBatchResponse(req, res, true));
+  app.get('/api/mf/task-batches/:id', (req, res) => {
+    if (Object.keys(req.query).length) return res.status(400).json({ error: 'Неизвестный параметр поручения.' });
+    try { return res.json(facultyTaskBatchStatus(loadDatabase(), (req as express.Request & { authUserId?: string }).authUserId!, String(req.params.id))); }
+    catch (error) {
+      if (error instanceof FacultyTaskCommandError) return res.status(error.status).json({ error: error.message });
+      return databaseMutationErrorResponse(res, error);
+    }
+  });
+  function facultyTaskCommandResponse(req: express.Request, res: express.Response, review: boolean, deadline = false) {
+    const actorId = (req as express.Request & { authUserId?: string }).authUserId;
+    const action = req.body?.action;
+    const actions = deadline ? ['deadline'] : review ? ['accept', 'return'] : ['start', 'submit'];
+    const fields = action === 'deadline' ? ['deadline'] : action === 'submit' ? ['text', 'link'] : action === 'return' ? ['expectedSubmissionVersion', 'reason']
+      : action === 'accept' ? ['expectedSubmissionVersion'] : [];
+    const allowed = ['action', 'expectedVersion', 'requesterId', 'creatorId', 'hostId', ...fields];
+    if (Object.keys(req.query).length || !req.body || typeof req.body !== 'object' || Array.isArray(req.body)
+      || Object.keys(req.body).some(key => !allowed.includes(key)) || !actions.includes(action)) {
+      return res.status(400).json({ error: 'Неизвестная команда или поле задачи.' });
+    }
+    try {
+      const command = { type: action, taskId: String(req.params.id), expectedVersion: req.body.expectedVersion,
+        ...Object.fromEntries(fields.filter(field => req.body[field] !== undefined).map(field => [field, req.body[field]])) } as FacultyTaskCommand;
+      const committed = mutateDatabaseAtomically(state => applyFacultyTaskCommand(state, actorId!,
+        String(req.get('Idempotency-Key') || ''), command));
+      if (committed.value.replayed) res.setHeader('Idempotency-Replayed', 'true');
+      if (action !== 'start') void flushNotificationDeliveries().catch(error => console.error('Faculty task delivery failed:', safeOperationalError(error)));
+      return res.json({ success: true, ...committed.value.result });
+    } catch (error) {
+      if (error instanceof FacultyTaskCommandError) return res.status(error.status).json({ error: error.message });
+      return databaseMutationErrorResponse(res, error);
+    }
+  }
+  app.post('/api/faculty/tasks/:id/action', (req, res) => facultyTaskCommandResponse(req, res, false));
+  app.post('/api/mf/tasks/:id/review', (req, res) => facultyTaskCommandResponse(req, res, true));
+  app.post('/api/mf/tasks/:id/deadline', (req, res) => facultyTaskCommandResponse(req, res, true, true));
+  function facultyTaskWorkflowResponse(req: express.Request, res: express.Response, reviewer: boolean) {
+    try {
+      const actorId = (req as express.Request & { authUserId?: string }).authUserId;
+      return res.json(facultyTaskWorkflowView(loadDatabase(), actorId!, String(req.params.id), req.query, reviewer));
+    } catch (error) {
+      if (error instanceof FacultyTaskCommandError) return res.status(error.status).json({ error: error.message });
+      return databaseMutationErrorResponse(res, error);
+    }
+  }
+  app.get('/api/faculty/tasks/:id/workflow', (req, res) => facultyTaskWorkflowResponse(req, res, false));
+  app.get('/api/mf/tasks/:id/workflow', (req, res) => facultyTaskWorkflowResponse(req, res, true));
+  app.get('/api/mf/tasks', (req, res) => {
+    try { return res.json(coreFacultyTaskListView(loadDatabase(), (req as express.Request & { authUserId?: string }).authUserId!, req.query)); }
+    catch (error) { if (error instanceof FacultyTaskCommandError) return res.status(error.status).json({ error: error.message }); return databaseMutationErrorResponse(res, error); }
+  });
+  app.get('/api/mf/tasks/calendar', (req, res) => {
+    try { return res.json(coreFacultyTaskCalendarView(loadDatabase(), (req as express.Request & { authUserId?: string }).authUserId!, req.query)); }
+    catch (error) { if (error instanceof FacultyTaskCommandError) return res.status(error.status).json({ error: error.message }); return databaseMutationErrorResponse(res, error); }
+  });
+  app.get('/api/mf/tasks/:id/history', (req, res) => {
+    try { return res.json(facultyTaskWorkflowView(loadDatabase(), (req as express.Request & { authUserId?: string }).authUserId!, String(req.params.id), req.query, true, true)); }
+    catch (error) { if (error instanceof FacultyTaskCommandError) return res.status(error.status).json({ error: error.message }); return databaseMutationErrorResponse(res, error); }
+  });
+  app.get('/api/mf/tasks/:id', (req, res) => {
+    if (Object.keys(req.query).length) return res.status(400).json({ error: 'Неизвестный параметр задачи.' });
+    try { return res.json(coreFacultyTaskDetailView(loadDatabase(), (req as express.Request & { authUserId?: string }).authUserId!, String(req.params.id))); }
+    catch (error) { if (error instanceof FacultyTaskCommandError) return res.status(error.status).json({ error: error.message }); return databaseMutationErrorResponse(res, error); }
+  });
+  function facultyTaskDiscussionResponse(req: express.Request, res: express.Response, reviewer: boolean, write: boolean) {
+    const actorId = (req as express.Request & { authUserId?: string }).authUserId!;
+    try {
+      if (!write) return res.json(facultyTaskDiscussionView(loadDatabase(), actorId, String(req.params.id), req.query, reviewer));
+      const allowed = ['expectedVersion', 'text', 'requesterId', 'creatorId', 'hostId', ...(reviewer ? ['participantId'] : [])];
+      if (Object.keys(req.query).length || !req.body || typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).some(key => !allowed.includes(key))) return res.status(400).json({ error: 'Неизвестное поле комментария.' });
+      const committed = mutateDatabaseAtomically(state => applyFacultyTaskComment(state, actorId, String(req.get('Idempotency-Key') || ''), {
+        taskId: String(req.params.id), expectedVersion: req.body.expectedVersion, text: req.body.text, ...(reviewer ? { participantId: req.body.participantId } : {}),
+      }, reviewer));
+      if (committed.value.replayed) res.setHeader('Idempotency-Replayed', 'true');
+      return res.json({ success: true, ...committed.value.result as object });
+    } catch (error) {
+      if (error instanceof FacultyTaskCommandError) return res.status(error.status).json({ error: error.message });
+      return databaseMutationErrorResponse(res, error);
+    }
+  }
+  app.get('/api/faculty/tasks/:id/discussion', (req, res) => facultyTaskDiscussionResponse(req, res, false, false));
+  app.post('/api/faculty/tasks/:id/comment', (req, res) => facultyTaskDiscussionResponse(req, res, false, true));
+  app.get('/api/mf/tasks/:id/discussion', (req, res) => facultyTaskDiscussionResponse(req, res, true, false));
+  app.post('/api/mf/tasks/:id/comment', (req, res) => facultyTaskDiscussionResponse(req, res, true, true));
+
   app.get('/api/faculty/my-tasks', (req, res) => {
     const state = loadDatabase();
     const authUserId = (req as express.Request & { authUserId?: string }).authUserId;
     const viewer = state.users.find((user) => user.id === authUserId);
-    if (!viewer || !isUserActive(viewer) || !isFacultyUser(viewer)) return res.status(403).json({ error: 'Faculty access required' });
-    const tasks = state.tasks
-      .filter((task) => (Array.isArray(task.assignedTo) ? task.assignedTo : []).includes(viewer.id))
-      .filter((task) => task.facultyId === viewer.facultyId || task.facultyId === 'all')
-      .map((task) => facultyTaskClientView(task, viewer.id));
-    return res.json({ tasks, serverNow: new Date().toISOString(), timeZone: PROJECT_TIME_ZONE });
+    if (!viewer || !canReadFacultyTasks(state, viewer)) return res.status(403).json({ error: 'Faculty access required' });
+    try {
+      const page = facultyTaskListView(state, viewer.id, req.query);
+      return res.json({ ...page, tasks: page.tasks.map(task => ({ ...facultyTaskClientView(task, viewer.id), deadlineGroup: task.deadlineGroup })), serverNow: new Date().toISOString(), timeZone: PROJECT_TIME_ZONE });
+    } catch (error) {
+      if (error instanceof FacultyTaskCommandError) return res.status(error.status).json({ error: error.message });
+      throw error;
+    }
+  });
+
+  app.get('/api/faculty/tasks/:id', (req, res) => {
+    const state = loadDatabase();
+    const authUserId = (req as express.Request & { authUserId?: string }).authUserId;
+    const viewer = state.users.find((user) => user.id === authUserId);
+    if (!viewer || !canReadFacultyTasks(state, viewer)) return res.status(403).json({ error: 'Faculty access required' });
+    const task = state.tasks.find((item) => item.id === req.params.id);
+    if (!task || !canReadFacultyTask(state, viewer, task)) return res.status(404).json({ error: 'Задача не найдена' });
+    return res.json({ task: facultyTaskClientView(task, viewer.id), serverNow: new Date().toISOString(), timeZone: PROJECT_TIME_ZONE });
   });
 
   function isAdminUser(state: SimulationState, userId?: string) {
@@ -2462,8 +2781,12 @@ async function startServer() {
   }
 
   async function deleteTelegramMessage(chatId: string | number, messageId?: number) {
+    return (await deleteTelegramMessageOutcome(chatId, messageId)).kind === 'deleted';
+  }
+
+  async function deleteTelegramMessageOutcome(chatId: string | number, messageId?: number): Promise<{ kind: 'deleted' | 'retry' | 'abandoned'; code?: string; retryAfterSeconds?: number }> {
     const botToken = process.env.TELEGRAM_BOT_TOKEN || process.env.BOT_TOKEN;
-    if (!botToken || !messageId) return false;
+    if (!botToken || !messageId) return { kind: 'retry', code: 'not_configured' };
     const tgApiBase = process.env.TELEGRAM_API_BASE || 'https://api.telegram.org';
     try {
       const response = await telegramFetch(`${tgApiBase}/bot${botToken}/deleteMessage`, {
@@ -2471,9 +2794,14 @@ async function startServer() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ chat_id: chatId, message_id: messageId }),
       });
-      return response.ok;
+      const data = await response.json().catch(() => null) as { ok?: boolean; result?: unknown; description?: string; error_code?: number; parameters?: { retry_after?: number } } | null;
+      if (response.ok && data?.ok === true && data.result === true) return { kind: 'deleted' };
+      if (response.status === 400 && data?.description?.toLowerCase().includes('message to delete not found')) return { kind: 'deleted' };
+      const rateLimited = response.status === 429 || data?.error_code === 429;
+      return { kind: rateLimited || response.status >= 500 || response.ok ? 'retry' : 'abandoned', code: `telegram_${data?.error_code || response.status}`,
+        retryAfterSeconds: rateLimited ? Math.max(1, Number(data?.parameters?.retry_after) || 60) : 60 };
     } catch {
-      return false;
+      return { kind: 'retry', code: 'transport', retryAfterSeconds: 60 };
     }
   }
 
@@ -2571,13 +2899,12 @@ async function startServer() {
     if (!botToken) return;
     const tgApiBase = process.env.TELEGRAM_API_BASE || 'https://api.telegram.org';
     try {
-      const response = await telegramFetch(`${tgApiBase}/bot${botToken}/sendMessage`, {
+      const response = await telegramFetch(`${tgApiBase}/bot${botToken}/${richHtml ? 'sendRichMessage' : 'sendMessage'}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           chat_id: chatId,
-          text: renderTelegramHtml(text),
-          parse_mode: 'HTML',
+          ...(richHtml ? { rich_message: { html: richHtml } } : { text: renderTelegramHtml(text), parse_mode: 'HTML' }),
           reply_markup: buildKeyboard(rows, includeWebApp, user),
           disable_notification: (silent || /^tasks?(?:_|$)/.test(chatSessions.get(String(chatId))?.flow || '')) || undefined,
         }),
@@ -2589,7 +2916,7 @@ async function startServer() {
       const data = await response.json() as { result?: { message_id?: number } };
       if (data.result?.message_id) {
         rememberChatPanelMessage(chatId, data.result.message_id);
-        await deleteOldChatPanels(chatId, data.result.message_id);
+        void deleteOldChatPanels(chatId, data.result.message_id);
         return data.result.message_id;
       }
     } catch (err) {
@@ -2625,7 +2952,7 @@ async function startServer() {
       const data = await response.json() as { result?: { message_id?: number } };
       if (data.result?.message_id) {
         rememberChatPanelMessage(chatId, data.result.message_id);
-        if (replaceExisting) await deleteOldChatPanels(chatId, data.result.message_id);
+        if (replaceExisting) void deleteOldChatPanels(chatId, data.result.message_id);
         return data.result.message_id;
       }
     } catch (err) {
@@ -2638,11 +2965,6 @@ async function startServer() {
     if (!botToken) return;
     const chatKey = String(chatId);
     const previousMessageId = chatNavigationMessageIds.get(chatKey);
-    if (previousMessageId) {
-      await deleteTelegramMessage(chatId, previousMessageId);
-      chatNavigationMessageIds.delete(chatKey);
-      persistChatPanelMessageIds();
-    }
     const tgApiBase = process.env.TELEGRAM_API_BASE || 'https://api.telegram.org';
     try {
       const response = await telegramFetch(`${tgApiBase}/bot${botToken}/sendMessage`, {
@@ -2664,6 +2986,7 @@ async function startServer() {
         const messageId = data.result.message_id;
         chatNavigationMessageIds.set(chatKey, messageId);
         persistChatPanelMessageIds();
+        if (previousMessageId) void deleteTelegramMessage(chatId, previousMessageId);
       }
     } catch (error) {
       console.error('Telegram navigation keyboard send failed:', error);
@@ -2702,16 +3025,41 @@ async function startServer() {
     );
     if (requiredDelay > 0) await new Promise((resolve) => setTimeout(resolve, requiredDelay));
 
+    if (delivery.category === 'faculty_task') {
+      const context = readFacultyTaskNotificationContext(delivery.dedupeKey);
+      if (!context || context.recipientId !== delivery.recipientId || !canDeliverFacultyTaskNotification(loadDatabase(), context, delivery.chatId)) {
+        return { kind: 'permanent', code: 'stale_faculty_task', message: 'Faculty task notification context is no longer current' };
+      }
+      const callback = `task_view:${context.taskId}`;
+      delivery = { ...delivery, text: facultyTaskNotificationText(context.action), messageThreadId: undefined,
+        replyMarkup: Buffer.byteLength(callback, 'utf8') <= 64
+          ? { inline_keyboard: [[{ text: 'Открыть задачу', callback_data: callback }]] } : undefined };
+    }
+
+    if (delivery.category === 'task_reminder') {
+      const context = readTaskReminderContext(delivery.dedupeKey);
+      const current = loadDatabase();
+      if (!context || context.recipientId !== delivery.recipientId || !canDeliverTaskReminder(current, context, delivery.chatId)) {
+        return { kind: 'permanent', code: 'stale_task_reminder', message: 'Task reminder context is no longer current' };
+      }
+      delivery = { ...delivery, text: taskReminderText(current.tasks.find(task => task.id === context.taskId)!, current, current.users.find(user => user.id === context.recipientId)!, context.reminderId !== null) };
+    }
     try {
       const tgApiBase = process.env.TELEGRAM_API_BASE || 'https://api.telegram.org';
-      const meetingRich = renderRichMeetingNotification(delivery.category, delivery.text);
-      const rich = meetingRich ?? renderRichTaskNotification(delivery.category, delivery.text);
+      const meetingCategories = ['meeting_created', 'meeting_updated', 'meeting_cancelled'];
+      const meetingCategory = delivery.category === 'important'
+        ? meetingCategories.find(category => delivery.dedupeKey.startsWith(category + '_'))
+        : meetingCategories.includes(delivery.category) ? delivery.category : undefined;
+      const meetingRich = delivery.richHtml ?? (meetingCategory ? renderLegacyRichMeeting(meetingCategory, delivery.text) : undefined);
+      const rich = meetingRich ?? renderRichTeamNotification(delivery.category, delivery.text)
+        ?? renderRichTaskNotification(delivery.category, delivery.text)
+        ?? (meetingCategory ? '<p>' + escapeHtml(delivery.text).replace(/\r?\n/g, '<br>') + '</p>' : undefined);
       const response = await telegramFetch(`${tgApiBase}/bot${botToken}/${rich ? 'sendRichMessage' : 'sendMessage'}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           chat_id: delivery.chatId,
-          ...(rich ? { rich_message: { html: rich, skip_entity_detection: meetingRich ? undefined : true } }
+          ...(rich ? { rich_message: { html: rich, skip_entity_detection: meetingCategory ? undefined : true } }
             : { text: renderTelegramHtml(delivery.text), parse_mode: 'HTML', disable_web_page_preview: delivery.disableWebPagePreview || undefined }),
           reply_markup: delivery.replyMarkup,
           disable_notification: delivery.disableNotification || undefined,
@@ -2762,7 +3110,7 @@ async function startServer() {
           .filter((delivery) => delivery.chatId !== 'unbound:important')
           .sort((a, b) => a.availableAt.localeCompare(b.availableAt))
           .find((delivery) => (
-            Boolean(delivery.expiresAt && Date.parse(delivery.expiresAt) <= nowMs)
+            Boolean(['planned', 'retry', 'sending'].includes(delivery.status) && delivery.expiresAt && Date.parse(delivery.expiresAt) <= nowMs)
             || ((delivery.status === 'planned' || delivery.status === 'retry') && Date.parse(delivery.availableAt) <= nowMs)
             || (delivery.status === 'sending' && (!delivery.leasedUntil || Date.parse(delivery.leasedUntil) <= nowMs))
           ));
@@ -2791,6 +3139,30 @@ async function startServer() {
           if (delivery) applyTelegramDeliveryOutcome(delivery, claimed.leaseToken, outcome);
         });
       }
+      // ponytail: reuse the serialized delivery worker; bound cleanup to 50 notices per tick.
+      const cleanupSnapshot = loadDatabase();
+      const candidates = (cleanupSnapshot.settings.notificationDeliveries || []).filter(item => facultyTaskNoticeCleanup(cleanupSnapshot, item)).slice(0, 50);
+      for (const candidate of candidates) {
+        const fresh = loadDatabase();
+        const current = fresh.settings.notificationDeliveries?.find(item => item.id === candidate.id);
+        const action = current && facultyTaskNoticeCleanup(fresh, current);
+        if (!current || !action) continue;
+        const outcome = action === 'expired' ? { kind: 'abandoned' as const, code: 'window_closed' }
+          : await deleteTelegramMessageOutcome(current.chatId, current.telegramMessageId);
+        mutateDatabaseAtomically(state => {
+          const delivery = state.settings.notificationDeliveries?.find(item => item.id === current.id);
+          if (!delivery || delivery.status !== 'sent' || delivery.chatId !== current.chatId
+            || delivery.telegramMessageId !== current.telegramMessageId || delivery.sentAt !== current.sentAt
+            || delivery.telegramDeletedAt || delivery.telegramDeleteAbandonedAt) return;
+          const at = new Date();
+          if (outcome.kind === 'deleted') delivery.telegramDeletedAt = at.toISOString();
+          else if (outcome.kind === 'abandoned') delivery.telegramDeleteAbandonedAt = at.toISOString();
+          delivery.telegramDeleteRetryAt = outcome.kind === 'retry' ? new Date(at.getTime() + (outcome.retryAfterSeconds || 60) * 1000).toISOString() : undefined;
+          delivery.telegramDeleteErrorCode = outcome.code;
+          delivery.updatedAt = at.toISOString();
+        });
+        if (outcome.kind === 'retry') break;
+      }
     })().finally(() => { notificationDeliveryFlushPromise = null; });
     return notificationDeliveryFlushPromise;
   }
@@ -2806,12 +3178,13 @@ async function startServer() {
     if (!botToken) return;
     const tgApiBase = process.env.TELEGRAM_API_BASE || 'https://api.telegram.org';
     try {
-      const response = await telegramFetch(`${tgApiBase}/bot${botToken}/${richHtml ? 'sendRichMessage' : 'sendMessage'}`, {
+      const response = await telegramFetch(`${tgApiBase}/bot${botToken}/sendMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           chat_id: chatId,
-          ...(richHtml ? { rich_message: { html: richHtml } } : { text: renderTelegramHtml(text), parse_mode: 'HTML' }),
+          text: renderTelegramHtml(text),
+          parse_mode: 'HTML',
           disable_web_page_preview: true,
           disable_notification: silent || undefined,
           message_thread_id: messageThreadId,
@@ -2836,21 +3209,19 @@ async function startServer() {
     state: SimulationState,
     text: string,
     prefix: string,
-    silent = false,
-    _immediateAttempts = 3,
-    existingNotificationId?: string,
+    richHtml: string,
   ) {
-    const notificationId = existingNotificationId || importantNotificationId(prefix, text);
+    const notificationId = importantNotificationId(prefix, text);
     const teamChatId = state.settings?.teamChatId;
     const importantThreadId = state.settings?.teamImportantThreadId;
     const delivery = await queueAndDeliverTelegram({
       id: notificationId,
       dedupeKey: notificationId,
       category: 'important',
+      richHtml,
       chatId: teamChatId && importantThreadId ? teamChatId : 'unbound:important',
       text,
       messageThreadId: importantThreadId,
-      disableNotification: silent,
     });
     if (delivery?.status === 'sent') {
       console.log(`[Important topic] delivered ${notificationId} to chat=${delivery.chatId} thread=${delivery.messageThreadId} message=${delivery.telegramMessageId}.`);
@@ -2892,6 +3263,7 @@ async function startServer() {
     await flushNotificationDeliveries();
   }
 
+  let telegramBotUsername: string | undefined;
   let telegramBotIdPromise: Promise<string | null> | null = null;
   async function telegramBotId() {
     if (telegramBotIdPromise) return telegramBotIdPromise;
@@ -2900,7 +3272,8 @@ async function startServer() {
       if (!botToken) return null;
       const tgApiBase = process.env.TELEGRAM_API_BASE || 'https://api.telegram.org';
       const response = await telegramFetch(`${tgApiBase}/bot${botToken}/getMe`);
-      const data = await response.json().catch(() => null) as { ok?: boolean; result?: { id?: string | number } } | null;
+      const data = await response.json().catch(() => null) as { ok?: boolean; result?: { id?: string | number; username?: string } } | null;
+      if (data?.ok && /^[a-zA-Z0-9_]{5,32}$/.test(data.result?.username || '')) telegramBotUsername = data!.result!.username;
       return data?.ok && data.result?.id ? String(data.result.id) : null;
     })().catch((error) => {
       console.error('Telegram getMe failed:', error);
@@ -3026,7 +3399,7 @@ async function startServer() {
     const menuButton = user && !isFacultyUser(user) && webAppUrl
       ? {
           type: 'web_app',
-          text: 'Начать',
+          text: WEB_APP_MENU_LABEL,
           web_app: { url: webAppUrl },
         }
       : { type: 'commands' };
@@ -3075,11 +3448,12 @@ async function startServer() {
     recipientIds: Iterable<string>,
     text: string,
     notificationPrefix: string,
+    richHtml: string,
     buttons: { text: string; action: string }[] | ((userId: string) => { text: string; action: string }[]) = [{ text: 'Открыть встречи', action: 'open_tma' }],
   ) {
     // The IMPORTANT topic is the canonical team announcement channel. Deliver it
     // before fan-out to personal chats so a burst of direct messages cannot starve it.
-    await deliverImportantNotification(state, text, notificationPrefix);
+    await deliverImportantNotification(state, text, notificationPrefix, richHtml);
     const sendJobs: Promise<boolean>[] = [];
     const storedMessages: BotMessage[] = [];
     for (const userId of recipientIds) {
@@ -3098,7 +3472,9 @@ async function startServer() {
       state.messages[target.id].push(storedMessage);
       storedMessages.push(storedMessage);
       if (target.telegramId) {
-        sendJobs.push(sendTelegramMessage(target.telegramId, text, targetButtons, false, target));
+        sendJobs.push(sendTelegramMessage(target.telegramId, text, targetButtons, false, target, false, {
+          category: notificationPrefix, dedupeKey: storedMessage.id, richHtml,
+        }));
       }
     }
     if (storedMessages.length) {
@@ -3312,12 +3688,14 @@ async function startServer() {
 
     state.meetings.push(meeting);
     saveDatabase(state, { changedMeetingIds: [meeting.id] });
-    const text = `${meetingKindText(meeting.kind).created}\n\n${meetingDetailsText(meeting, state)}\n\nПожалуйста, освободите это время.`;
+    const details = meetingDetailRows(meeting, state);
+    const text = `${meetingKindText(meeting.kind).created}\n\n*${meeting.title}*\n\n${meetingDetailLines(meeting, details)}\n\nПожалуйста, освободите это время.`;
     await notifyMeetingRecipients(
       state,
       meetingRecipientIds(state, meeting),
       text,
       'meeting_created',
+      renderRichMeeting(meeting.kind, meeting.title, { event: 'created', details: details.filter(([label, value]) => label !== 'Мероприятие' || value !== 'не указано'), description: meeting.description }),
       (userId) => meetingRsvpButtons(meeting, userId),
     );
     await syncPersistedMeetingCalendar(meeting.id);
@@ -3329,7 +3707,7 @@ async function startServer() {
     const botToken = process.env.TELEGRAM_BOT_TOKEN || process.env.BOT_TOKEN;
     if (!botToken) return;
     const tgApiBase = process.env.TELEGRAM_API_BASE || 'https://api.telegram.org';
-    const description = 'Нажми синюю кнопку «Начать» внизу слева — откроется MegaBot. Если кнопки нет, отправь /start. Здесь можно отмечать свободные слоты, смотреть встречи и работать с задачами команды.';
+    const description = `Нажми синюю кнопку «${WEB_APP_MENU_LABEL}» внизу слева — откроется MegaBot. Если кнопки нет, отправь /start. Здесь можно отмечать свободные слоты, смотреть встречи и работать с задачами команды.`;
     const shortDescription = 'Слоты, встречи и задачи команды ITMO MEGABATTLE.';
     const calls = [
       ['setMyDescription', { description }],
@@ -3355,7 +3733,7 @@ async function startServer() {
     keyboardOnly = false,
     recipient?: User,
     silent = false,
-    deliveryOptions: { dedupeKey?: string; category?: string; expiresAt?: string } = {},
+    deliveryOptions: { dedupeKey?: string; category?: string; expiresAt?: string; richHtml?: string } = {},
   ): Promise<boolean> {
     const webAppUrl = configuredWebAppUrl();
 
@@ -3377,7 +3755,8 @@ async function startServer() {
           if (b.action === 'open_meetings') targetUrl.searchParams.set('tab', 'meetings');
           return [{
             text: b.text,
-            web_app: { url: targetUrl.toString() }
+            web_app: { url: targetUrl.toString() },
+            ...(deliveryOptions.category === 'availability_reminder' ? { style: 'success' } : {}),
           }];
         }
         return [{
@@ -3393,6 +3772,7 @@ async function startServer() {
       recipientId: recipient?.id,
       chatId,
       text,
+      richHtml: deliveryOptions.richHtml,
       replyMarkup: Object.keys(replyMarkup).length > 0 ? replyMarkup : undefined,
       disableNotification: silent,
       expiresAt: deliveryOptions.expiresAt,
@@ -3403,7 +3783,7 @@ async function startServer() {
   async function showProfilePanel(chatId: string | number, user: User, state: SimulationState) {
     const navigationMessageId = chatNavigationMessageIds.get(String(chatId));
     if (navigationMessageId) {
-      await deleteTelegramMessage(chatId, navigationMessageId);
+      void deleteTelegramMessage(chatId, navigationMessageId);
       chatNavigationMessageIds.delete(String(chatId));
       persistChatPanelMessageIds();
     }
@@ -3449,7 +3829,7 @@ async function startServer() {
   async function showWelcomePanel(chatId: string | number, user: User) {
     const facultyText = isFacultyUser(user)
       ? 'Здесь можно посмотреть профиль и работать со своими задачами.'
-      : 'Здесь можно отметить свободные слоты, посмотреть встречи и работать с задачами. Mini App открывается синей кнопкой «Начать» внизу слева.';
+      : `Здесь можно отметить свободные слоты, посмотреть встречи и работать с задачами. Mini App открывается синей кнопкой «${WEB_APP_MENU_LABEL}» внизу слева.`;
     await sendTelegramKeyboard(
       chatId,
       `*Привет, ${user.realName || 'участник'}!*\n\nЯ MegaBot команды ITMO MEGABATTLE. ${facultyText}\n\nВыбери нужный раздел кнопками под строкой ввода.`,
@@ -3674,12 +4054,38 @@ async function startServer() {
   }
 
   async function showTasksPanel(chatId: string | number, user: User, state: SimulationState) {
+    if (isFacultyUser(user)) {
+      chatSessions.delete(String(chatId));
+      const tasks = state.tasks.filter(task => canReadFacultyTask(state, user, task) && !['completed', 'cancelled'].includes(task.status));
+      await sendTaskTelegramKeyboard(chatId, tasks.length
+        ? `Твои задачи:\n\n${tasks.map(task => `${task.title}\nСтатус: ${taskStatusLabel(task.status)}\nДедлайн: ${formatShortDate(task.deadline)}`).join('\n\n')}`
+        : 'Активных задач пока нет.', [['Мои задачи', 'Помощь']], false, user);
+      return;
+    }
     chatSessions.set(String(chatId), { flow: 'tasks_root' });
     await sendTaskTelegramKeyboard(chatId, tasksSummaryText(user, state), [
       ['Управлять задачами', 'Создать задачу'],
       ['Свободные задачи', 'Выполненные задачи'],
       ['Назад'],
     ], false, user);
+  }
+
+  async function showWorkflowDraftPrompt(chatId: string | number, user: User) {
+    const session = chatSessions.get(String(chatId));
+    if (!session?.workflowContext || session.flow !== 'faculty_workflow_draft') return;
+    if (session.workflowDraftStep === 'confirm') {
+      await sendTaskInlinePanel(chatId, 'Черновик сохранён. Подтверди действие или напиши «Изменить текст».', [[
+        { text: session.workflowContext.action === 'submit' ? 'Отправить на проверку' : 'Вернуть на доработку', callback_data: `fwd:${session.workflowContext.nonce}` },
+        { text: 'Отменить черновик', callback_data: `fwc:${session.workflowContext.nonce}` },
+      ]]);
+    } else await sendTaskTelegramKeyboard(chatId, session.workflowDraftStep === 'text' ? 'Что сделано? Напиши результат (до 4000 символов).'
+      : session.workflowDraftStep === 'link' ? 'Пришли HTTP/HTTPS ссылку или напиши «Без ссылки».' : 'Напиши причину возврата (до 1000 символов).', [['Отмена']], false, user);
+  }
+
+  function openWorkflowDraft(chatId: string | number, telegramId: string | number, taskId: string, action: 'submit' | 'return') {
+    const saved = mutateDatabaseAtomically(latest => beginFacultyTaskBotDraft(latest, telegramId, chatId, taskId, action)).value;
+    chatSessions.set(String(chatId), { flow: 'faculty_workflow_draft', workflowContext: saved.context, workflowDraftVersion: saved.version,
+      workflowDraftStep: action === 'return' ? saved.reason ? 'confirm' : 'reason' : saved.text ? 'confirm' : 'text' });
   }
 
   async function showTeamPanel(chatId: string | number, user: User, state: SimulationState) {
@@ -3870,9 +4276,9 @@ async function startServer() {
     const state = loadDatabase();
     const now = new Date();
     let changed = false;
-    const notifications: Array<{ taskId: string; reminderId: string; target: User; text: string; dedupeKey: string }> = [];
+    const notifications: Array<{ context: TaskReminderContext; target: User; text: string; dedupeKey: string }> = [];
     for (const task of state.tasks) {
-      if (task.status === 'completed' || task.status === 'cancelled' || !task.reminders?.length) continue;
+      if (task.facultyWorkflow !== undefined || task.status === 'completed' || task.status === 'cancelled' || !task.reminders?.length) continue;
       const deadline = parseShortDate(task.deadline);
       if (!deadline) continue;
       for (const reminder of task.reminders) {
@@ -3886,52 +4292,44 @@ async function startServer() {
           shouldSend = now.getTime() - last.getTime() >= intervalMs;
         }
         if (!shouldSend) continue;
-        const cycle = reminder.type === 'before_deadline' ? 'once' : (reminder.lastSentAt || task.createdAt || 'initial');
         for (const id of assignedIds(task)) {
           const target = state.users.find((user) => user.id === id);
           if (!target || !isUserActive(target)) continue;
-          const text = `Напоминание по задаче:\n\n${taskDetailsText(task, state)}\n\nТекущий статус: ${taskStatusLabel(task.status)}`;
-          const dedupeKey = `task_reminder:${task.id}:${reminder.id}:${cycle}:${target.id}`;
+          const text = taskReminderText(task, state, target, true);
+          const context = taskReminderContext(task, reminder, target);
+          if (!canDeliverTaskReminder(state, context)) continue;
+          const dedupeKey = taskReminderDeliveryKey(context);
           if (!state.messages[target.id]) state.messages[target.id] = [];
           if (!state.messages[target.id].some((message) => message.id === dedupeKey)) {
             state.messages[target.id].push({ id: dedupeKey, userId: target.id, sender: 'bot', text, timestamp: now.toISOString() });
             changed = true;
           }
-          notifications.push({ taskId: task.id, reminderId: reminder.id, target, text, dedupeKey });
+          notifications.push({ context, target, text, dedupeKey });
         }
       }
     }
     if (changed && !saveDatabase(state)) return;
-    const results = new Map<string, boolean[]>();
+    const outcomes: Array<{ context: TaskReminderContext; delivered: boolean }> = [];
     for (const notification of notifications) {
-      const delivered = !notification.target.telegramId || await sendTaskTelegramMessage(
+      const delivered = canDeliverTaskReminder(loadDatabase(), notification.context) && (!notification.target.telegramId || await sendTaskTelegramMessage(
         notification.target.telegramId,
         notification.text,
         undefined,
         false,
         notification.target,
         { dedupeKey: notification.dedupeKey, category: 'task_reminder' },
-      );
-      const key = `${notification.taskId}:${notification.reminderId}`;
-      const values = results.get(key) || [];
-      values.push(delivered);
-      results.set(key, values);
+      ));
+      outcomes.push({ context: notification.context, delivered });
     }
-    if (!results.size) return;
+    if (!outcomes.length) return;
     mutateDatabaseAtomically((latestState) => {
-      for (const task of latestState.tasks) {
-        for (const reminder of task.reminders || []) {
-          const outcomes = results.get(`${task.id}:${reminder.id}`);
-          if (!outcomes?.length || !outcomes.every(Boolean)) continue;
-          if (reminder.type === 'before_deadline') reminder.sentAt = now.toISOString();
-          else reminder.lastSentAt = now.toISOString();
-          task.version = Number(task.version || 1) + 1;
-        }
-      }
+      acknowledgeTaskReminders(latestState, outcomes, now);
     });
   }
 
   // Resolve an already allowed user inside Telegram WebApp.
+  runTaskRemindersOnce = sendTaskReminders;
+  flushTaskNotificationOutbox = flushNotificationDeliveries;
   app.post('/api/user/get-or-create', (req, res) => {
     const ipLimit = authIpRateLimit(req.ip || req.socket.remoteAddress || 'unknown');
     if (!ipLimit.allowed) {
@@ -3952,11 +4350,19 @@ async function startServer() {
     const displayName = [telegramUser.firstName, telegramUser.lastName].filter(Boolean).join(' ').trim();
 
     const state = loadDatabase();
-    const user = findUserByTelegramIdentity(state, telegramId, username)
+    const user = findUserByTelegramIdentity(state, telegramId)
       || ensureEnvAdminUser(state, telegramId, username, displayName || undefined);
 
     if (!user) {
-      return res.status(403).json({ success: false, error: 'Вас нет в списке участников. Попросите админа добавить ваш Telegram в раздел «Команда».' });
+      if (req.body?.intent === 'faculty-registration' && state.settings?.facultyModule
+        && !state.users.some(item => item.telegramId === String(telegramId))) {
+        if (!isAllowedMutationOrigin(req)) return res.status(403).json({ error: 'Неверный источник запроса.' });
+        const token = createSessionToken({ subject: 'onboarding', telegramId: String(telegramId) });
+        if (!token) return res.status(503).json({ error: 'Вход временно недоступен.' });
+        res.setHeader('Set-Cookie', `megabot_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600; Secure`);
+        return res.json({ success: false, scope: 'onboarding', onboarding: true, error: 'Заполни анкету участника факультета в боте.' });
+      }
+      return res.status(403).json({ success: false, error: 'Для входа в команду нужна личная ссылка от администратора. Откройте её в чате с ботом.' });
     }
 
     let changed = false;
@@ -3985,7 +4391,7 @@ async function startServer() {
     if (changed && !saveDatabase(state)) {
       return res.status(503).json({ success: false, error: 'Не удалось надёжно сохранить вход. Повторите позже.' });
     }
-    const sessionToken = createSessionToken(user.id);
+    const sessionToken = createSessionToken({ subject: 'member', userId: user.id });
     if (sessionToken) {
       res.setHeader(
         'Set-Cookie',
@@ -3994,16 +4400,82 @@ async function startServer() {
     }
 
     if (isFacultyUser(user)) {
-      user.registered = true;
-      saveDatabase(state);
-      return res.json({ success: false, externalOnly: true, user, error: 'Для вашей роли Mini App закрыт. Пользуйтесь задачами в чате с ботом.' });
+      return res.json({ success: false, externalOnly: true, scope: 'faculty', accessState: 'legacy-active', user: clientUser(user, user), error: 'Для вашей роли Mini App закрыт. Пользуйтесь задачами в чате с ботом.' });
     }
 
-    res.json({ success: true, user });
+    res.json({ success: true, scope: 'core', accessState: 'legacy-active', user: clientUser(user, user) });
   });
+
+  const clickerAudience = new Set((process.env.TELEGRAM_CLICKER_USERS ?? '*').split(',').map(id => id.trim()));
+
+  async function clickerApi(method: string, body: object) {
+    const token = process.env.TELEGRAM_BOT_TOKEN || process.env.BOT_TOKEN;
+    const base = process.env.TELEGRAM_API_BASE || 'https://api.telegram.org';
+    try {
+      const response = await telegramFetch(`${base}/bot${token}/${method}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const result = await response.json() as { ok?: boolean; description?: string };
+      if (response.ok && result.ok) return;
+      if (method === 'answerWidgetQuery' && response.status === 400
+          && /query is too old|query ID is invalid/i.test(result.description || '')) return;
+    } catch {
+      // Keep bot credentials out of inbox errors and logs.
+    }
+    throw new Error(`Telegram ${method} failed`);
+  }
 
   async function handleTelegramUpdate(update: any) {
     const res = { json: <T>(body: T) => body };
+
+    const query = update.widget_query;
+    if (query) {
+      const id = String(query.from?.id);
+      if (/^[1-9]\d{0,15}$/.test(id) && String(query.chat?.id) === id
+          && query.chat.type === 'private' && query.type?.type === 'data'
+          && typeof query.data === 'string' && query.data.startsWith('mc:')) {
+        const name = [...String(query.from.first_name || 'Игрок')].slice(0, 18).join('');
+        const result = clickerAudience.has(id) || clickerAudience.has('*')
+          ? mutateDatabaseAtomically(state => {
+            state.settings ||= {};
+            const players = state.settings.clickerPlayers ||= {};
+            const now = Date.now();
+            const page = /^mc:b:([0-9]{1,9})$/.exec(query.data);
+            const daily = query.data === 'mc:d' || query.data.startsWith('mc:d.');
+            if (!page && !daily) return applyClickerQuery(players, id, name, query.data, now);
+            if (state.settings.clickerBoard?.day !== clickerDay(now)) {
+              state.settings.clickerBoard = clickerBoard(players, now);
+            }
+            const saved = daily ? applyClickerDaily(players, id, name, query.data, now) : {};
+            return { ...saved, board: clickerBoardPage(state.settings.clickerBoard, id, Number(page?.[1] || 0)) };
+          }).value
+          : { error: 'access' };
+        await clickerApi('answerWidgetQuery', { widget_query_id: query.id, data: JSON.stringify(result) });
+      }
+      return res.json({ ok: true });
+    }
+
+    const message = update.message;
+    if (message?.text === '/clicker' && message.chat?.type === 'private'
+        && String(message.from?.id) === String(message.chat.id)
+        && (clickerAudience.has(String(message.from.id)) || clickerAudience.has('*'))) {
+      const player = loadDatabase().settings?.clickerPlayers?.[String(message.from.id)];
+      await clickerApi('sendWidget', {
+        chat_id: message.chat.id, html: rankedClickerWidget, allow_queries: true, caption: 'мегакликер',
+        chat_data: player ? JSON.stringify(clickerCheckpoint(player, Date.now())) : undefined,
+      });
+      return res.json({ ok: true });
+    }
+
+    const onboardingSenderId = update.callback_query?.from?.id || update.message?.from?.id;
+    // Classification only reads the private snapshot; mutable handlers still
+    // receive detached state through loadDatabase/mutateDatabaseAtomically.
+    if (!isEnvAdmin(onboardingSenderId) && isFacultyRegistrationUpdate(databaseStateCache || loadDatabase(), update)) {
+      const processed = mutateDatabaseAtomically((state) => processFacultyRegistrationUpdate(state, update)).value;
+      await flushNotificationDeliveries();
+      if (update.callback_query) await answerCallback(update.callback_query.id, processed === 'limited' ? 'Сейчас не удалось принять действие. Подожди минуту; если не поможет — обратись к администратору.' : undefined);
+      return res.json({ ok: true });
+    }
 
     const timerChannel = channelFromMembership(update);
     if (timerChannel) {
@@ -4046,7 +4518,7 @@ async function startServer() {
       const fromUser = callback.from;
       const chatId = callback.message?.chat?.id || fromUser.id;
       const state = loadDatabase();
-      const user = state.users.find(u => isUserActive(u) && u.telegramId === String(fromUser.id));
+      const user = findUserByTelegramIdentity(state, fromUser.id);
 
       if (!user) {
         await answerCallback(callback.id, 'Сначала напиши /start');
@@ -4061,8 +4533,61 @@ async function startServer() {
       if (processedCallbackIds.size > 2_000) {
         processedCallbackIds.delete(processedCallbackIds.values().next().value as string);
       }
+      if (isFacultyUser(user) && (!canReadFacultyTasks(state, user)
+        || String(chatId) !== String(fromUser.id)
+        || !['nav_profile', 'nav_tasks'].includes(action) && !/^task_view:[^:]+$/.test(action) && !/^(fwt|fwd|fwc):[a-f0-9]{32}$/.test(action))) {
+        chatSessions.delete(String(chatId));
+        await answerCallback(callback.id, 'Это действие недоступно. Открой приложение.');
+        return res.json({ ok: true });
+      }
+      if (/^task_(claim|release|complete):/.test(action)) {
+        const task = state.tasks.find(item => item.id === action.split(':')[1]);
+        if (task && await denyReviewedTaskMutation(task, chatId, user, callback.id)) return res.json({ ok: true });
+      }
 
       const callbackMessageId = Number(callback.message?.message_id);
+      if (/^(fwd|fwc|fwr):[a-f0-9]{32}$/.test(action)) {
+        const session = chatSessions.get(String(chatId));
+        const context = session?.workflowContext;
+        await answerCallback(callback.id);
+        try {
+          if (!context || chatSessions.get(String(chatId)) !== session) throw new FacultyTaskCommandError(409, 'Кнопка устарела. Открой задачу заново.');
+          assertFacultyTaskBotContext(loadDatabase(), context, fromUser.id, chatId, action.slice(4));
+          if (action.startsWith('fwr:')) {
+            if (context.action !== 'accept') throw new FacultyTaskCommandError(409, 'Открой результат заново.');
+            const current = createFacultyTaskBotContext(loadDatabase(), fromUser.id, chatId, context.taskId, 'accept');
+            if (current.expectedVersion !== context.expectedVersion || current.expectedSubmissionVersion !== context.expectedSubmissionVersion) throw new FacultyTaskCommandError(409, 'Результат обновился. Открой его заново.');
+            openWorkflowDraft(chatId, fromUser.id, context.taskId, 'return');
+            await showWorkflowDraftPrompt(chatId, user);
+          } else {
+            if (!session || !(session.flow === 'faculty_workflow_draft' || action.startsWith('fwd:') && session.flow === 'faculty_workflow_committed') || !session.workflowDraftVersion) throw new FacultyTaskCommandError(409, 'Черновик изменился. Открой задачу заново.');
+            if (action.startsWith('fwc:')) mutateDatabaseAtomically(latest => cancelFacultyTaskBotDraft(latest, fromUser.id, chatId, context.taskId, context.nonce, session.workflowDraftVersion!));
+            else mutateDatabaseAtomically(latest => commitFacultyTaskBotDraft(latest, context, fromUser.id, chatId, session.workflowDraftVersion!));
+            if (action.startsWith('fwc:')) chatSessions.delete(String(chatId));
+            else session.flow = 'faculty_workflow_committed';
+            void flushNotificationDeliveries().catch(error => console.error('Faculty task delivery failed:', safeOperationalError(error)));
+            await sendTaskTelegramKeyboard(chatId, action.startsWith('fwc:') ? 'Черновик отменён.' : context.action === 'submit' ? 'Результат отправлен на проверку.' : 'Задача возвращена на доработку.', isFacultyUser(user) ? [['Мои задачи', 'Помощь']] : [['Меню']], false, user);
+          }
+        } catch (error) {
+          if (!(error instanceof FacultyTaskCommandError)) throw error;
+          await sendTaskTelegramKeyboard(chatId, error.message, isFacultyUser(user) ? [['Мои задачи', 'Помощь']] : [['Меню']], false, user);
+        }
+        return res.json({ ok: true });
+      }
+      if (/^fwt:[a-f0-9]{32}$/.test(action)) {
+        const context = chatSessions.get(String(chatId))?.workflowContext;
+        await answerCallback(callback.id);
+        try {
+          if (!context || chatSessions.get(String(chatId))?.workflowContext !== context) throw new FacultyTaskCommandError(409, 'Кнопка устарела. Открой задачу заново.');
+          mutateDatabaseAtomically(latest => applyFacultyTaskBotContext(latest, context, fromUser.id, chatId, action.slice(4)));
+          if (context.action !== 'start') void flushNotificationDeliveries().catch(error => console.error('Faculty task delivery failed:', safeOperationalError(error)));
+          await sendTaskTelegramKeyboard(chatId, context.action === 'accept' ? 'Результат принят.' : 'Работа над задачей начата.', isFacultyUser(user) ? [['Мои задачи', 'Помощь']] : [['Меню']], false, user);
+        } catch (error) {
+          if (!(error instanceof FacultyTaskCommandError)) throw error;
+          await sendTaskTelegramKeyboard(chatId, error.message, isFacultyUser(user) ? [['Мои задачи', 'Помощь']] : [['Меню']], false, user);
+        }
+        return res.json({ ok: true });
+      }
       const currentPanelId = chatPanelMessageIds.get(String(chatId));
       const isSlotPanelAction = action === 'nav_slots'
         || action === 'slot_edit'
@@ -4397,28 +4922,66 @@ async function startServer() {
       if (action.startsWith('task_view:')) {
         const taskId = action.split(':')[1];
         const task = state.tasks.find(t => t.id === taskId);
-        if (!task) {
+        if (!task || isFacultyUser(user) && !canReadFacultyTask(state, user, task)) {
           await answerCallback(callback.id, 'Задача не найдена');
+          return res.json({ ok: true });
+        }
+        if (task.facultyWorkflow && ((isFacultyUser(user) && task.facultyWorkflow.phase === 'in_progress')
+          || (!isFacultyUser(user) && task.facultyWorkflow.phase === 'review'))) {
+          await answerCallback(callback.id);
+          try {
+            if (isFacultyUser(user)) {
+              openWorkflowDraft(chatId, fromUser.id, task.id, 'submit');
+              await showWorkflowDraftPrompt(chatId, user);
+            } else {
+              const context = createFacultyTaskBotContext(loadDatabase(), fromUser.id, chatId, task.id, 'accept');
+              chatSessions.set(String(chatId), { flow: 'faculty_workflow_review', workflowContext: context });
+              await sendTaskInlinePanel(chatId, 'Результат ожидает проверки. Открой карточку в приложении перед решением.', [[
+                { text: 'Принять результат', callback_data: `fwt:${context.nonce}` }, { text: 'Вернуть с причиной', callback_data: `fwr:${context.nonce}` },
+              ]]);
+            }
+          } catch (error) {
+            if (!(error instanceof FacultyTaskCommandError)) throw error;
+            await sendTaskTelegramKeyboard(chatId, error.message, isFacultyUser(user) ? [['Мои задачи', 'Помощь']] : [['Меню']], false, user);
+          }
+          return res.json({ ok: true });
+        }
+        if (isFacultyUser(user) && task.facultyWorkflow?.phase === 'new' && task.status !== 'cancelled') {
+          const context = createFacultyTaskBotContext(state, fromUser.id, chatId, task.id, 'start');
+          chatSessions.set(String(chatId), { flow: 'faculty_workflow_start', workflowContext: context });
+          await answerCallback(callback.id);
+          if (chatSessions.get(String(chatId))?.workflowContext !== context) return res.json({ ok: true });
+          try {
+            const fresh = createFacultyTaskBotContext(loadDatabase(), fromUser.id, chatId, task.id, 'start');
+            if (fresh.actorRevision !== context.actorRevision || fresh.accessVersion !== context.accessVersion
+              || fresh.expectedVersion !== context.expectedVersion || Date.parse(context.expiresAt) <= Date.now()) return res.json({ ok: true });
+          } catch (error) {
+            if (!(error instanceof FacultyTaskCommandError)) throw error;
+            return res.json({ ok: true });
+          }
+          await sendTaskInlinePanel(chatId, 'Начать работу над назначенной задачей?', [[{ text: 'Начать работу', callback_data: `fwt:${context.nonce}` }]]);
           return res.json({ ok: true });
         }
         const webAppUrl = configuredWebAppUrl();
         if (webAppUrl && callbackMessageId) {
           const targetUrl = new URL(webAppUrl);
           targetUrl.searchParams.set('tab', 'tasks');
+          targetUrl.searchParams.set('task', task.id);
           await editTelegramReplyMarkup(chatId, callbackMessageId, [[{
             text: 'Посмотреть задачу',
             web_app: { url: targetUrl.toString() },
           }]]);
           await answerCallback(callback.id, 'Кнопка обновлена — нажми ещё раз');
-          await sendNavigationKeyboard(chatId, [['Меню']], user);
+          await sendNavigationKeyboard(chatId, isFacultyUser(user) ? [['Мои задачи', 'Помощь']] : [['Меню']], user);
           return res.json({ ok: true });
         }
         await answerCallback(callback.id);
-        const buttons = task.status === 'open'
+        const buttons = !isFacultyUser(user) && task.status === 'open'
           ? [[{ text: 'Взять задачу', callback_data: `task_claim:${task.id}` }]]
           : [];
-        await sendTaskInlinePanel(chatId, taskDetailsText(task, state), buttons);
-        await sendNavigationKeyboard(chatId, [['Меню']], user);
+        const visibleTask = isFacultyUser(user) ? { ...facultyTaskClientView(task, user.id), completedBy: task.completedBy === user.id ? task.completedBy : undefined } : task;
+        await sendTaskInlinePanel(chatId, taskDetailsText(visibleTask, state), buttons);
+        await sendNavigationKeyboard(chatId, isFacultyUser(user) ? [['Мои задачи', 'Помощь']] : [['Меню']], user);
         return res.json({ ok: true });
       }
 
@@ -4531,10 +5094,10 @@ async function startServer() {
       const fromUser = update.message.from;
       const text = update.message.text.trim();
 
-      const state = loadDatabase();
+      let state = loadDatabase();
 
       const displayName = [fromUser.first_name, fromUser.last_name].filter(Boolean).join(' ').trim();
-      let user = findUserByTelegramIdentity(state, fromUser.id, fromUser.username)
+      let user = findUserByTelegramIdentity(state, fromUser.id)
         || ensureEnvAdminUser(state, fromUser.id, fromUser.username, displayName);
       const chatType = String(update.message.chat.type || 'private');
       const isGroupChat = chatType === 'group' || chatType === 'supergroup';
@@ -4791,12 +5354,58 @@ async function startServer() {
         return res.json({ ok: true });
       }
 
+      if (!user && update.__megaInviteHash && chatType === 'private' && chatId === fromUser.id) {
+        try {
+          const joined = mutateDatabaseAtomically((latest) => consumeTelegramInviteHash(latest, String(update.__megaInviteHash), String(fromUser.id), fromUser.username));
+          state = joined.state;
+          user = state.users.find((candidate) => candidate.id === joined.value.id);
+        } catch (error) {
+          if (!(error instanceof TelegramIdentityError) && !(error instanceof DatabaseMutationError)) throw error;
+          await sendTelegramKeyboard(chatId, error.message, [['Помощь']], false);
+          return res.json({ ok: true });
+        }
+      }
+
+      const workflowSession = chatSessions.get(String(chatId));
+      if (user && chatType === 'private' && workflowSession?.flow === 'faculty_workflow_draft' && workflowSession.workflowContext) {
+        const navigation = /^(\/start|\/tasks|меню|назад|мои задачи)$/i.test(text.trim());
+        if (navigation) chatSessions.delete(String(chatId));
+        else {
+          const context = workflowSession.workflowContext;
+          await deleteTelegramMessage(chatId, update.message.message_id);
+          try {
+            if (chatSessions.get(String(chatId)) !== workflowSession) throw new FacultyTaskCommandError(409, 'Диалог изменился. Открой задачу заново.');
+            if (/^(отмена|\/cancel)$/i.test(text.trim())) {
+              mutateDatabaseAtomically(latest => cancelFacultyTaskBotDraft(latest, fromUser.id, chatId, context.taskId, context.nonce, workflowSession.workflowDraftVersion!));
+              chatSessions.delete(String(chatId));
+              await sendTaskTelegramKeyboard(chatId, 'Черновик отменён.', isFacultyUser(user) ? [['Мои задачи', 'Помощь']] : [['Меню']], false, user);
+            } else if (text.trim().toLowerCase() === 'изменить текст') {
+              assertFacultyTaskBotContext(loadDatabase(), context, fromUser.id, chatId, context.nonce);
+              workflowSession.workflowDraftStep = context.action === 'return' ? 'reason' : 'text';
+              await showWorkflowDraftPrompt(chatId, user);
+            } else {
+              const step = workflowSession.workflowDraftStep;
+              if (step === 'confirm') throw new FacultyTaskCommandError(400, 'Нажми кнопку подтверждения или напиши «Изменить текст».');
+              const payload = step === 'reason' ? { reason: text } : step === 'link' ? { link: /^(без ссылки|-)$/i.test(text.trim()) ? '' : text } : { text };
+              const saved = mutateDatabaseAtomically(latest => saveFacultyTaskBotDraft(latest, context, fromUser.id, chatId, workflowSession.workflowDraftVersion!, payload)).value;
+              workflowSession.workflowDraftVersion = saved.version;
+              workflowSession.workflowDraftStep = step === 'text' ? 'link' : 'confirm';
+              await showWorkflowDraftPrompt(chatId, user);
+            }
+          } catch (error) {
+            if (!(error instanceof FacultyTaskCommandError)) throw error;
+            await sendTaskTelegramKeyboard(chatId, error.message, [['Отмена']], false, user);
+          }
+          return res.json({ ok: true });
+        }
+      }
+
       if (!user) {
-        await deleteTelegramMessage(chatId, update.message.message_id);
+        void deleteTelegramMessage(chatId, update.message.message_id);
         await configureChatMenuButton(chatId, undefined);
         await sendTelegramKeyboard(
           chatId,
-          'Вас нет в списке участников. Попросите админа добавить ваш Telegram в раздел «Команда», а потом нажмите /start ещё раз.',
+          'Для входа в команду нужна личная ссылка от администратора. Попросите прислать приглашение и откройте его в этом чате.',
           [['Помощь']],
           false,
         );
@@ -4808,7 +5417,10 @@ async function startServer() {
         if (!user.joinedAt) user.joinedAt = new Date().toISOString();
         user.lastSeenAt = new Date().toISOString();
       }
-      await deleteTelegramMessage(chatId, update.message.message_id);
+      // Active multi-step flows retain their async boundary and fresh-access
+      // checks. Plain navigation does not need to wait for chat cleanup.
+      if (workflowSession) await deleteTelegramMessage(chatId, update.message.message_id);
+      else void deleteTelegramMessage(chatId, update.message.message_id);
       if (isEnvAdmin(fromUser.id) && user.role !== 'admin') {
         user.role = 'admin';
       }
@@ -4846,7 +5458,7 @@ async function startServer() {
           return res.json({ ok: true });
         }
 
-        const myTasks = state.tasks.filter((task) => assignedIds(task).includes(user.id) && !['completed', 'cancelled'].includes(task.status));
+        const myTasks = state.tasks.filter((task) => canReadFacultyTask(state, user, task) && !['completed', 'cancelled'].includes(task.status));
         if (cmd.startsWith('/start')) {
           await sendTaskTelegramKeyboard(chatId, `Привет, ${user.realName}! Здесь будут только задачи от команды MEGABATTLE.`, [['Мои задачи', 'Помощь']], false, user);
           saveDatabase(state);
@@ -4881,23 +5493,27 @@ async function startServer() {
           const index = Number(normalizedText) - 1;
           const selectedTaskId = session.taskIds?.[index];
           const task = state.tasks.find((item) => item.id === selectedTaskId);
-          if (!task) {
+          if (!task || !canReadFacultyTask(state, user, task) || ['completed', 'cancelled'].includes(task.status)) {
+            chatSessions.delete(chatKey);
             await sendTelegramKeyboard(chatId, 'Не нашёл задачу с таким номером. Введи номер ещё раз.', [['Назад']], false, user);
             return res.json({ ok: true });
           }
+          if (await denyReviewedTaskMutation(task, chatId, user)) return res.json({ ok: true });
           chatSessions.set(chatKey, { flow: 'faculty_task_status', selectedTaskId: task.id });
           await sendTelegramKeyboard(chatId, `Задача: ${task.title}\nВыбери новый статус.`, [['Ждет', 'В работе'], ['Выполнено', 'Назад']], false, user);
           return res.json({ ok: true });
         }
 
         if (session?.flow === 'faculty_task_status') {
+          const currentTask = state.tasks.find(item => item.id === session.selectedTaskId);
+          if (currentTask && await denyReviewedTaskMutation(currentTask, chatId, user)) return res.json({ ok: true });
           const selectedStatus = parseFacultyTaskStatus(text);
           if (!selectedStatus) {
             await sendTelegramKeyboard(chatId, 'Выбери статус кнопкой: Ждет, В работе или Выполнено.', [['Ждет', 'В работе'], ['Выполнено', 'Назад']], false, user);
             return res.json({ ok: true });
           }
           const task = state.tasks.find((item) => item.id === session.selectedTaskId);
-          if (!task) {
+          if (!task || !canReadFacultyTask(state, user, task) || ['completed', 'cancelled'].includes(task.status)) {
             chatSessions.delete(chatKey);
             await sendTelegramKeyboard(chatId, 'Задача не найдена. Открой список заново.', [['Мои задачи', 'Помощь']], false, user);
             return res.json({ ok: true });
@@ -4918,7 +5534,9 @@ async function startServer() {
             await sendTelegramKeyboard(chatId, 'Задача не найдена. Открой список заново.', [['Мои задачи', 'Помощь']], false, user);
             return res.json({ ok: true });
           }
-          if (!assignedIds(task).includes(user.id) || task.status === 'cancelled' || task.status === 'completed') {
+          const currentUser = latestState.users.find((item) => item.id === user.id);
+          if (await denyReviewedTaskMutation(task, chatId, user)) return res.json({ ok: true });
+          if (!currentUser || !canReadFacultyTask(latestState, currentUser, task) || task.status === 'cancelled' || task.status === 'completed') {
             chatSessions.delete(chatKey);
             await sendTelegramKeyboard(chatId, 'Задача уже изменилась и этот переход больше недоступен. Открой список заново.', [['Мои задачи', 'Помощь']], false, user);
             return res.json({ ok: true });
@@ -4973,6 +5591,15 @@ async function startServer() {
         return res.json({ ok: true });
       }
 
+      if (normalizedText === 'изменить' && ['slots_root', 'slots_edit'].includes(session?.flow || '')) {
+        await showSlotWeekPicker(chatId, user, state);
+        return res.json({ ok: true });
+      }
+
+      if (session?.flow.startsWith('task_complete_') && !['назад', 'меню'].includes(normalizedText)) {
+        const currentTask = loadDatabase().tasks.find(item => item.id === session.completionTaskId);
+        if (currentTask && await denyReviewedTaskMutation(currentTask, chatId, user)) return res.json({ ok: true });
+      }
       if (session?.flow === 'task_complete_time' && normalizedText !== 'назад') {
         if (normalizedText === 'указать вручную') {
           chatSessions.set(chatKey, { ...session, flow: 'task_complete_custom' });
@@ -5048,6 +5675,10 @@ async function startServer() {
 
       if (normalizedText === 'назад' || normalizedText === 'меню') {
         const currentSession = chatSessions.get(chatKey);
+        if (normalizedText === 'назад' && ['slots_root', 'slots_edit'].includes(currentSession?.flow || '')) {
+          await showProfilePanel(chatId, user, state);
+          return res.json({ ok: true });
+        }
         if (normalizedText === 'назад' && currentSession?.flow === 'tasks_root') {
           chatSessions.delete(chatKey);
           await showProfilePanel(chatId, user, state);
@@ -5515,11 +6146,6 @@ async function startServer() {
           user,
         );
         return res.json({ ok: true });
-      if (normalizedText === 'изменить' && ['slots_root', 'slots_edit'].includes(session?.flow || '')) {
-        await showSlotWeekPicker(chatId, user, state);
-        return res.json({ ok: true });
-      }
-
       } else if (cmd === 'команда') {
         await showTeamPanel(chatId, user, state);
         return res.json({ ok: true });
@@ -5582,6 +6208,7 @@ async function startServer() {
   async function queueTelegramUpdate(update: any) {
     const chatKey = String(
       update.callback_query?.message?.chat?.id
+      || update.widget_query?.chat?.id
       || update.callback_query?.from?.id
       || update.message?.chat?.id
       || update.chat_member?.chat?.id
@@ -5596,44 +6223,56 @@ async function startServer() {
     await previous.catch(() => undefined);
     try {
       return await handleTelegramUpdate(update);
+    } catch (error) {
+      // Durable inbox retries must reach the receipt-backed workflow command
+      // after a failed save. Legacy callback deduplication keeps its old policy.
+      if (/^fw[tdcr]:[a-f0-9]{32}$/.test(String(update.callback_query?.data || ''))) processedCallbackIds.delete(update.callback_query.id);
+      throw error;
     } finally {
       releaseQueue();
       void tail.finally(() => {
-        if (normalizedText === 'назад' && ['slots_root', 'slots_edit'].includes(currentSession?.flow || '')) {
-          await showProfilePanel(chatId, user, state);
-          return res.json({ ok: true });
-        }
         if (telegramChatUpdateQueues.get(chatKey) === tail) telegramChatUpdateQueues.delete(chatKey);
       });
     }
   }
 
   function persistTelegramUpdates(updates: unknown[]) {
-    return mutateDatabaseAtomically((state) => recordTelegramUpdates(state, updates)).value;
+    return inboxStore ? inboxStore.record(updates) : mutateDatabaseAtomically((state) => recordTelegramUpdates(state, updates)).value;
+  }
+
+  function mutateInboxEntry<T>(id: number, action: (entry: TelegramInboxEntry) => T) {
+    if (inboxStore) return inboxStore.mutate(id, action);
+    return mutateDatabaseAtomically((state) => {
+      const entry = state.settings?.telegramInbox?.find((item) => item.updateId === id);
+      if (entry) return action(entry);
+    }).value;
   }
 
   async function flushTelegramInbox() {
     markWorkerHeartbeat('telegram_inbox');
     if (telegramInboxFlushPromise) return telegramInboxFlushPromise;
     telegramInboxFlushPromise = (async () => {
-      while (true) {
-        const snapshot = loadDatabase();
-        const inbox = snapshot.settings?.telegramInbox || [];
-        const nowMs = Date.now();
-        const candidate = inbox.slice().sort((a, b) => a.updateId - b.updateId).find((entry) => {
-          const due = ((entry.status === 'received' || entry.status === 'retry') && Date.parse(entry.availableAt) <= nowMs)
-            || (entry.status === 'processing' && (!entry.leasedUntil || Date.parse(entry.leasedUntil) <= nowMs));
-          if (!due) return false;
-          return !inbox.some((earlier) => earlier.chatKey === entry.chatKey && earlier.updateId < entry.updateId
-            && earlier.status !== 'completed' && earlier.status !== 'failed');
-        });
-        if (!candidate) break;
-        const claimed = mutateDatabaseAtomically((state) => {
-          const entry = state.settings?.telegramInbox?.find((item) => item.updateId === candidate.updateId);
-          if (!entry) return undefined;
+      while (!isShuttingDown) {
+        // Let ingress acknowledgements and other requests run between commits.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const candidateId = inboxStore ? inboxStore.next() : (() => {
+          const snapshot = databaseStateCache?.settings?.availabilityWeekStart === currentWeekStartIso()
+            ? databaseStateCache : loadDatabase();
+          const inbox = snapshot.settings?.telegramInbox || [];
+          const nowMs = Date.now();
+          return inbox.slice().sort((a, b) => a.updateId - b.updateId).find((entry) => {
+            const due = ((entry.status === 'received' || entry.status === 'retry') && Date.parse(entry.availableAt) <= nowMs)
+              || (entry.status === 'processing' && (!entry.leasedUntil || Date.parse(entry.leasedUntil) <= nowMs));
+            if (!due) return false;
+            return !inbox.some((earlier) => earlier.chatKey === entry.chatKey && earlier.updateId < entry.updateId
+              && earlier.status !== 'completed' && earlier.status !== 'failed');
+          })?.updateId;
+        })();
+        if (candidateId === undefined) break;
+        const claimed = mutateInboxEntry(candidateId, (entry) => {
           const leaseToken = claimTelegramInboxEntry(entry, new Date());
           return leaseToken ? { entry: structuredClone(entry), leaseToken } : undefined;
-        }).value;
+        });
         if (!claimed) continue;
         try {
           const failOnceId = Number(process.env.TELEGRAM_INBOX_FAIL_UPDATE_ONCE || -1);
@@ -5641,16 +6280,10 @@ async function startServer() {
             throw new Error('Injected Telegram inbox processing failure');
           }
           await queueTelegramUpdate(claimed.entry.payload);
-          mutateDatabaseAtomically((state) => {
-            const entry = state.settings?.telegramInbox?.find((item) => item.updateId === claimed.entry.updateId);
-            if (entry) completeTelegramInboxEntry(entry, claimed.leaseToken);
-          });
+          mutateInboxEntry(claimed.entry.updateId, (entry) => completeTelegramInboxEntry(entry, claimed.leaseToken));
         } catch (error) {
           console.error(`Telegram inbox update ${claimed.entry.updateId} failed:`, error);
-          mutateDatabaseAtomically((state) => {
-            const entry = state.settings?.telegramInbox?.find((item) => item.updateId === claimed.entry.updateId);
-            if (entry) failTelegramInboxEntry(entry, claimed.leaseToken, error);
-          });
+          mutateInboxEntry(claimed.entry.updateId, (entry) => failTelegramInboxEntry(entry, claimed.leaseToken, error));
         }
       }
     })().finally(() => { telegramInboxFlushPromise = null; });
@@ -5693,7 +6326,8 @@ async function startServer() {
     // Check if username already exists
     const exists = state.users.some(u => u.username.toLowerCase() === sanitizedUsername.toLowerCase());
     if (exists) {
-      return res.status(400).json({ error: 'Пользователь с таким Telegram username уже есть в команде' });
+      const existing = state.users.find(u => u.username.toLowerCase() === sanitizedUsername.toLowerCase())!;
+      return res.status(400).json({ error: isUserActive(existing) ? 'Пользователь с таким Telegram username уже есть в команде' : 'Этот участник отключён. Найди его через поиск по команде и нажми «Восстановить участника».' });
     }
 
     const newUserId = `u_${crypto.randomUUID()}`;
@@ -5726,20 +6360,57 @@ async function startServer() {
     res.json({ success: true, user: newUser });
   });
 
-  // Delete a user (Team member)
+  app.post('/api/user/restore', (req, res) => {
+    const actorId = (req as express.Request & { authUserId?: string }).authUserId;
+    if (!isAdminUser(loadDatabase(), actorId)) return res.status(403).json({ error: 'Восстанавливать участников может только администратор' });
+    if (typeof req.body?.userId !== 'string' || typeof req.body?.expectedDeactivatedAt !== 'string' || req.body?.confirmed !== true) return res.status(400).json({ error: 'Подтверди восстановление выбранного участника' });
+    try {
+      const result = mutateDatabaseAtomically(state => {
+        if (!isAdminUser(state, actorId)) throw new DatabaseMutationError(403, 'Доступ администратора изменился');
+        const restored = restoreCoreUser(state, req.body.userId, req.body.expectedDeactivatedAt);
+        if (!restored.ok) throw new DatabaseMutationError(restored.status, restored.error);
+        revokeUserSessions(restored.user.id);
+        return { success: true };
+      });
+      return res.json(result);
+    } catch (error) { return databaseMutationErrorResponse(res, error); }
+  });
+
+  app.post('/api/user/telegram-invite', async (req, res) => {
+    const authUserId = (req as express.Request & { authUserId?: string }).authUserId;
+    if (!isAdminUser(loadDatabase(), authUserId)) return res.status(403).json({ error: 'Приглашать участников может только администратор.' });
+    await telegramBotId();
+    if (!telegramBotUsername) {
+      telegramBotIdPromise = null;
+      return res.status(503).json({ error: 'Не удалось получить ссылку на бота. Повтори позже.' });
+    }
+    try {
+      const invite = mutateDatabaseAtomically((latest) => issueTelegramInvite(latest, authUserId!, String(req.body?.userId || ''), req.body?.expectedVersion)).value;
+      return res.json({ inviteUrl: `https://t.me/${telegramBotUsername}?start=invite_${invite.token}`, expiresAt: invite.expiresAt, version: invite.version });
+    } catch (error) {
+      if (error instanceof TelegramIdentityError) return res.status(error.status).json({ error: error.message });
+      return databaseMutationErrorResponse(res, error);
+    }
+  });
+
+  // Permanently delete a core team member and every live personal reference.
   app.post('/api/user/delete', (req, res) => {
     const { requesterId, userId, confirmTaskRelease } = req.body;
     const state = loadDatabase();
-
     if (!isAdminUser(state, requesterId)) {
       return res.status(403).json({ error: 'Удалять участников может только админ' });
     }
-
-    const result = deactivateUser(state, String(userId || ''), requesterId, confirmTaskRelease === true);
-    if (!result.ok) return res.status(result.status).json(result);
-    if (!saveDatabase(state)) return res.status(503).json({ error: 'Не удалось надёжно сохранить изменение. Повторите позже.' });
-    revokeUserSessions(userId);
-    res.json({ success: true, user: result.user, impact: result.impact });
+    if (userId === requesterId) return res.status(409).json({ error: 'Нельзя удалить собственный аккаунт' });
+    try {
+      const result = purgeCoreUser(state, String(userId || ''), requesterId, confirmTaskRelease === true);
+      if (!result.ok) return res.status(result.status).json(result);
+      if (!saveDatabase(state, { purgedUserId: result.user.id })) {
+        return res.status(503).json({ error: 'Не удалось сохранить удаление. Попробуй ещё раз.' });
+      }
+      lastCorePurgeRevision = state.settings!.databaseRevision!;
+      revokeUserSessions(result.user.id);
+      return res.json({ success: true, user: result.user, impact: result.impact });
+    } catch (error) { return databaseMutationErrorResponse(res, error); }
   });
 
   // Update user birthday or details
@@ -5756,6 +6427,11 @@ async function startServer() {
     const user = state.users.find(u => u.id === userId);
     if (!user) {
       return res.status(404).json({ error: 'Пользователь не найден' });
+    }
+
+    if (state.settings?.facultyModule?.accessByUser[user.id]
+      && (role !== undefined || competencies !== undefined || primaryCompetency !== undefined)) {
+      return res.status(409).json({ error: 'Факультетские роли и допуск изменяются через раздел МФ.' });
     }
 
     const cleanRealName = String(realName || '').trim();
@@ -5836,6 +6512,7 @@ async function startServer() {
     const cleanName = String(name || '').trim();
     state.competencies = (state.competencies || []).filter((item) => item !== cleanName);
     state.users.forEach((user) => {
+      if (user.role !== 'admin' && user.role !== 'organizer') return;
       user.competencies = (user.competencies || []).filter((item) => item !== cleanName);
       if (user.primaryCompetency === cleanName) user.primaryCompetency = '';
     });
@@ -5844,38 +6521,183 @@ async function startServer() {
     res.json({ success: true, competencies: state.competencies });
   });
 
-  app.post('/api/faculty/competency/add', (req, res) => {
-    const { requesterId, name } = req.body;
+  function accessChangeView(state: SimulationState, item: FacultyAccessChange, admin: boolean) {
+    const module = state.settings?.facultyModule;
+    const role = module?.roleCatalog.find(role => role.id === item.primaryRoleId);
+    const delivery = state.settings?.notificationDeliveries?.find(delivery => delivery.dedupeKey === `faculty-access-change:${item.id}:${item.version}`);
+    const user = admin ? state.users.find(user => user.id === item.userId) : undefined;
+    return { id: item.id, version: item.version, status: item.status, createdAt: item.createdAt, updatedAt: item.updatedAt,
+      faculty: { id: item.facultyId, name: state.faculties.find(faculty => faculty.id === item.facultyId)?.name || 'Факультет недоступен' },
+      role: { id: item.primaryRoleId, label: role?.label || 'Роль недоступна', active: Boolean(role?.active) },
+      ...(item.decision ? { decision: { at: item.decision.at, reason: item.decision.reason || '', roleIds: item.decision.roleIds || [], notificationStatus: delivery?.status || 'not_recorded' } } : {}),
+      ...(admin ? { user: user ? { id: user.id, realName: user.realName, username: user.username, facultyId: user.facultyId || '',
+        competencies: user.competencies || [], primaryCompetency: user.primaryCompetency || '', active: isUserActive(user) } : null,
+        currentRoleIds: module?.accessByUser[item.userId]?.roleIds || module?.roleCatalog.filter(role => user?.competencies?.includes(role.label)).map(role => role.id) || [] } : {}),
+    };
+  }
+  app.get('/api/faculty/access-changes', (req, res) => {
     const state = loadDatabase();
-    if (!isAdminUser(state, requesterId)) {
-      return res.status(403).json({ error: 'Компетенции факультетов может менять только админ' });
+    const actorId = (req as express.Request & { authUserId?: string }).authUserId;
+    const user = state.users.find(user => user.id === actorId);
+    if (!user || !isFacultyUser(user)) return res.status(403).json({ error: 'Доступен только собственный факультетский запрос.' });
+    if (Object.keys(req.query).length) return res.status(400).json({ error: 'Запросы определяются текущим входом, без параметров пользователя.' });
+    const requests = (state.settings?.facultyModule?.accessChanges || []).filter(item => item.userId === actorId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+    return res.json({ initialized: Boolean(state.settings?.facultyModule), requests: requests.slice(0, 20).map(item => accessChangeView(state, item, false)), total: requests.length });
+  });
+  app.get('/api/mf/access-changes', (req, res) => {
+    const state = loadDatabase();
+    const actorId = (req as express.Request & { authUserId?: string }).authUserId;
+    if (!isAdminUser(state, actorId)) return res.status(403).json({ error: 'Решать запросы может только администратор.' });
+    const status = req.query.status === undefined ? 'pending' : req.query.status;
+    const offset = req.query.offset === undefined ? '0' : req.query.offset;
+    if (Object.keys(req.query).some(key => !['status', 'offset'].includes(key)) || typeof status !== 'string'
+      || !['pending', 'approved', 'rejected', 'cancelled'].includes(status) || typeof offset !== 'string' || !/^(0|[1-9]\d{0,3})$/.test(offset)) return res.status(400).json({ error: 'Некорректный фильтр или страница запросов.' });
+    const requests = (state.settings?.facultyModule?.accessChanges || []).filter(item => item.status === status)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+    const start = Number(offset);
+    return res.json({ initialized: Boolean(state.settings?.facultyModule), total: requests.length,
+      requests: requests.slice(start, start + 20).map(item => accessChangeView(state, item, true)), nextOffset: start + 20 < requests.length ? start + 20 : null });
+  });
+  function accessChangeCommandResponse(req: express.Request, res: express.Response, command: FacultyCommand, allowedFields: string[], admin = false) {
+    const actorId = (req as express.Request & { authUserId?: string }).authUserId;
+    if (admin && !isAdminUser(loadDatabase(), actorId)) return res.status(403).json({ error: 'Решать запросы может только администратор.' });
+    if (Object.keys(req.query).length || !req.body || typeof req.body !== 'object' || Array.isArray(req.body)
+      || Object.keys(req.body).some(key => ![...allowedFields, 'requesterId', 'creatorId', 'hostId'].includes(key))) return res.status(400).json({ error: 'Неизвестное поле запроса.' });
+    try {
+      const committed = mutateDatabaseAtomically(state => {
+        const result = applyFacultyCommand(state, { kind: 'member', userId: actorId! }, String(req.get('Idempotency-Key') || ''), command);
+        // Revoke before committing changed access. A failed DB save may log out the
+        // participant, but cannot grant new access with an old durable session.
+        // Replays must not revoke a fresh session created after the first approval.
+        if (!result.replayed && command.type === 'access-change.decision' && command.decision === 'approve') {
+          try { revokeUserSessions(result.result.userId!); }
+          catch { throw new DatabaseMutationError(503, 'Не удалось завершить прежние сессии. Доступ не изменён, повтори решение позже.'); }
+        }
+        return result;
+      });
+      if (committed.value.replayed) res.setHeader('Idempotency-Replayed', 'true');
+      if (admin) void flushNotificationDeliveries().catch(error => console.error('Faculty access decision delivery failed:', safeOperationalError(error)));
+      return res.json({ success: true, ...committed.value.result, ...(admin ? { notificationQueued: true } : {}) });
+    } catch (error) {
+      if (error instanceof FacultyCommandError) return res.status(error.status).json({ error: error.message });
+      return databaseMutationErrorResponse(res, error);
     }
-    const cleanName = String(name || '').trim();
-    if (!cleanName) return res.status(400).json({ error: 'Название компетенции обязательно' });
-    if (!state.facultyCompetencies) state.facultyCompetencies = [];
-    if (!state.facultyCompetencies.some((item) => item.toLowerCase() === cleanName.toLowerCase())) {
-      state.facultyCompetencies.push(cleanName);
+  }
+  app.post('/api/faculty/access-change', (req, res) => accessChangeCommandResponse(req, res,
+    { type: 'access-change.create', facultyId: req.body?.facultyId, primaryRoleId: req.body?.primaryRoleId }, ['facultyId', 'primaryRoleId']));
+  app.post('/api/faculty/access-change/cancel', (req, res) => accessChangeCommandResponse(req, res,
+    { type: 'access-change.cancel', requestId: req.body?.requestId, expectedVersion: req.body?.expectedVersion }, ['requestId', 'expectedVersion']));
+  app.post('/api/mf/access-changes/:id/decision', (req, res) => accessChangeCommandResponse(req, res,
+    { type: 'access-change.decision', requestId: String(req.params.id), expectedVersion: req.body?.expectedVersion, decision: req.body?.decision,
+      ...(req.body?.roleIds !== undefined ? { roleIds: req.body.roleIds } : {}), ...(req.body?.reason !== undefined ? { reason: req.body.reason } : {}) },
+    ['expectedVersion', 'decision', 'roleIds', 'reason'], true));
+
+  app.get('/api/mf/registrations', (req, res) => {
+    const actorId = (req as express.Request & { authUserId?: string }).authUserId;
+    const state = loadDatabase();
+    if (!isAdminUser(state, actorId)) return res.status(403).json({ error: 'Проверять заявки может только администратор.' });
+    try { return res.json(facultyRegistrationQueue(state, req.query)); }
+    catch (error) {
+      if (error instanceof FacultyCommandError) return res.status(error.status).json({ error: error.message });
+      throw error;
     }
-    if (!saveDatabase(state)) return res.status(503).json({ error: 'Не удалось надёжно сохранить изменение. Повторите позже.' });
-    res.json({ success: true, facultyCompetencies: state.facultyCompetencies });
+  });
+  app.post('/api/mf/registrations/:id/decision', (req, res) => {
+    const actorId = (req as express.Request & { authUserId?: string }).authUserId;
+    if (!isAdminUser(loadDatabase(), actorId)) return res.status(403).json({ error: 'Проверять заявки может только администратор.' });
+    const allowed = ['decision', 'expectedVersion', 'additionalRoleIds', 'reason', 'requesterId', 'creatorId', 'hostId'];
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).some(key => !allowed.includes(key))) {
+      return res.status(400).json({ error: 'Неизвестное поле решения.' });
+    }
+    try {
+      const committed = mutateDatabaseAtomically(state => applyFacultyCommand(state, { kind: 'member', userId: actorId! },
+        String(req.get('Idempotency-Key') || ''), { type: 'application.decision', applicationId: String(req.params.id),
+          expectedVersion: req.body.expectedVersion, decision: req.body.decision,
+          ...(req.body.additionalRoleIds !== undefined ? { additionalRoleIds: req.body.additionalRoleIds } : {}),
+          ...(req.body.reason !== undefined ? { reason: req.body.reason } : {}),
+        }));
+      if (committed.value.replayed) res.setHeader('Idempotency-Replayed', 'true');
+      void flushNotificationDeliveries().catch(error => console.error('Faculty decision delivery failed:', safeOperationalError(error)));
+      return res.json({ success: true, ...committed.value.result, notificationQueued: true });
+    } catch (error) {
+      if (error instanceof FacultyCommandError) return res.status(error.status).json({ error: error.message });
+      return databaseMutationErrorResponse(res, error);
+    }
   });
 
-  app.post('/api/faculty/competency/delete', (req, res) => {
-    const { requesterId, name } = req.body;
+  app.get('/api/mf/roles', (req, res) => {
+    const actorId = (req as express.Request & { authUserId?: string }).authUserId;
     const state = loadDatabase();
-    if (!isAdminUser(state, requesterId)) {
-      return res.status(403).json({ error: 'Компетенции факультетов может менять только админ' });
-    }
-    const cleanName = String(name || '').trim();
-    state.facultyCompetencies = (state.facultyCompetencies || []).filter((item) => item !== cleanName);
-    state.users.forEach((user) => {
-      if (!isFacultyUser(user)) return;
-      user.competencies = (user.competencies || []).filter((item) => item !== cleanName);
-      if (user.primaryCompetency === cleanName) user.primaryCompetency = '';
-    });
-    if (!saveDatabase(state)) return res.status(503).json({ error: 'Не удалось надёжно сохранить изменение. Повторите позже.' });
-    res.json({ success: true, facultyCompetencies: state.facultyCompetencies });
+    if (!isAdminUser(state, actorId)) return res.status(403).json({ error: 'Управлять ролями может только администратор.' });
+    return res.json({ initialized: Boolean(state.settings?.facultyModule), roles: state.settings?.facultyModule?.roleCatalog || [] });
   });
+
+  function facultyAdminCommandResponse(req: express.Request, res: express.Response, command: FacultyCommand, allowedFields: string[]) {
+    const actorId = (req as express.Request & { authUserId?: string }).authUserId;
+    if (!isAdminUser(loadDatabase(), actorId)) return res.status(403).json({ error: 'Это действие доступно только администратору.' });
+    const actorFields = ['requesterId', 'creatorId', 'hostId']; // injected by session middleware
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)
+      || Object.keys(req.body).some(key => ![...allowedFields, ...actorFields].includes(key))) {
+      return res.status(400).json({ error: 'Неизвестное поле команды.' });
+    }
+    try {
+      const committed = mutateDatabaseAtomically(state => applyFacultyCommand(state,
+        { kind: 'member', userId: actorId! }, String(req.get('Idempotency-Key') || ''), command));
+      if (committed.value.replayed) res.setHeader('Idempotency-Replayed', 'true');
+      return res.json({ success: true, ...committed.value.result,
+        ...(command.type === 'membership.update' ? {} : { roles: committed.state.settings!.facultyModule!.roleCatalog }) });
+    } catch (error) {
+      if (error instanceof FacultyCommandError) return res.status(error.status).json({ error: error.message });
+      return databaseMutationErrorResponse(res, error);
+    }
+  }
+  app.post('/api/mf/roles/initialize', (req, res) => facultyAdminCommandResponse(req, res, { type: 'catalog.initialize' }, []));
+  app.post('/api/mf/roles', (req, res) => facultyAdminCommandResponse(req, res, { type: 'role.create', label: req.body?.label }, ['label']));
+  app.patch('/api/mf/roles/:id', (req, res) => facultyAdminCommandResponse(req, res, {
+    type: 'role.update', roleId: String(req.params.id), expectedVersion: req.body?.expectedVersion,
+    ...(req.body?.label !== undefined ? { label: req.body.label } : {}),
+    ...(req.body?.active !== undefined ? { active: req.body.active } : {}),
+  }, ['expectedVersion', 'label', 'active']));
+  app.patch('/api/mf/users/:id/membership', (req, res) => facultyAdminCommandResponse(req, res, {
+    type: 'membership.update', userId: String(req.params.id), expectedVersion: req.body?.expectedVersion,
+    facultyId: req.body?.facultyId, roleIds: req.body?.roleIds, primaryRoleId: req.body?.primaryRoleId,
+  }, ['expectedVersion', 'facultyId', 'roleIds', 'primaryRoleId']));
+
+  function legacyFacultyCompetency(req: express.Request, res: express.Response, archive: boolean) {
+    const actorId = (req as express.Request & { authUserId?: string }).authUserId || req.body?.requesterId;
+    if (!isAdminUser(loadDatabase(), actorId)) return res.status(403).json({ error: 'Управлять ролями может только администратор.' });
+    const name = req.body?.name;
+    if (typeof name !== 'string' || !name.trim() || name.trim().length > 100 || /[\u0000-\u001f\u007f]/.test(name)) {
+      return res.status(400).json({ error: 'Укажи название роли длиной до 100 символов.' });
+    }
+    const cleanName = name.trim();
+    try {
+      const committed = mutateDatabaseAtomically(state => {
+        const module = state.settings?.facultyModule;
+        if (module) {
+          const role = module.roleCatalog.find(item => item.label.toLocaleLowerCase('ru-RU') === cleanName.toLocaleLowerCase('ru-RU'));
+          // Compatibility clients have no version/key. Exact repeated add/archive is a no-op.
+          if (role && role.active !== archive) return;
+          if (!role && archive) return;
+          applyFacultyCommand(state, { kind: 'member', userId: actorId }, `legacy-role:${crypto.randomUUID()}`,
+            role ? { type: 'role.update', roleId: role.id, expectedVersion: role.version, active: !archive }
+              : { type: 'role.create', label: cleanName });
+        } else {
+          // Do not enable registration or migrate identities through an old catalog button.
+          const labels = state.facultyCompetencies ||= [];
+          if (archive) state.facultyCompetencies = labels.filter(item => item.toLocaleLowerCase('ru-RU') !== cleanName.toLocaleLowerCase('ru-RU'));
+          else if (!labels.some(item => item.toLocaleLowerCase('ru-RU') === cleanName.toLocaleLowerCase('ru-RU'))) labels.push(cleanName);
+        }
+      });
+      return res.json({ success: true, facultyCompetencies: committed.state.facultyCompetencies });
+    } catch (error) {
+      if (error instanceof FacultyCommandError) return res.status(error.status).json({ error: error.message });
+      return databaseMutationErrorResponse(res, error);
+    }
+  }
+  app.post('/api/faculty/competency/add', (req, res) => legacyFacultyCompetency(req, res, false));
+  app.post('/api/faculty/competency/delete', (req, res) => legacyFacultyCompetency(req, res, true));
 
   app.post('/api/faculty/user/add', (req, res) => {
     const { requesterId, realName, username, role, facultyId, competencies } = req.body;
@@ -5883,26 +6705,23 @@ async function startServer() {
     if (!isAdminUser(state, requesterId)) {
       return res.status(403).json({ error: 'Добавлять ответственных может только админ' });
     }
-    if (!realName || !username || !facultyId || !['faculty_responsible', 'faculty_helper'].includes(role)) {
+    if (textFieldError(realName, 200, true) || textFieldError(username, 64, true) || textFieldError(facultyId, 200, true)
+      || !['faculty_responsible', 'faculty_helper'].includes(role)) {
       return res.status(400).json({ error: 'Заполни имя, Telegram, факультет и роль' });
     }
     const cleanCompetencies = Array.isArray(competencies)
       ? competencies.filter((item: string) => state.facultyCompetencies?.includes(item))
       : [];
-    const sanitizedUsername = username.startsWith('@') ? username : '@' + username;
-    let user = state.users.find((u) => u.username.toLowerCase() === sanitizedUsername.toLowerCase());
-    if (user) {
-      user.realName = realName;
-      user.role = role;
-      user.facultyId = facultyId;
-      user.registered = Boolean(user.telegramId);
-      user.competencies = cleanCompetencies;
-      user.primaryCompetency = user.competencies[0] || '';
-    } else {
-      user = {
+    const cleanUsername = username.trim();
+    const sanitizedUsername = cleanUsername.startsWith('@') ? cleanUsername : '@' + cleanUsername;
+    if (!/^@[a-zA-Z0-9_]{1,32}$/.test(sanitizedUsername)) return res.status(400).json({ error: 'Проверь Telegram username: нужен формат @username.' });
+    if (state.users.some((user) => user.username.toLowerCase() === sanitizedUsername.toLowerCase())) {
+      return res.status(409).json({ error: 'Участник с таким Telegram уже есть. Измени его существующую карточку; добавление не заменяет аккаунт.' });
+    }
+    const user: User = {
         id: `u_${crypto.randomUUID()}`,
         username: sanitizedUsername,
-        realName,
+        realName: realName.trim(),
         role,
         facultyId,
         avatarSeed: sanitizedUsername.toLowerCase(),
@@ -5912,10 +6731,9 @@ async function startServer() {
         primaryCompetency: cleanCompetencies[0] || '',
         joinedAt: new Date().toISOString(),
         lastSeenAt: '',
-      };
-      state.users.push(user);
-      state.messages[user.id] = [];
-    }
+    };
+    state.users.push(user);
+    state.messages[user.id] = [];
     if (!saveDatabase(state)) return res.status(503).json({ error: 'Не удалось надёжно сохранить изменение. Повторите позже.' });
     res.json({ success: true, user });
   });
@@ -5928,18 +6746,48 @@ async function startServer() {
     }
     const user = state.users.find((u) => u.id === userId);
     if (!user || !isFacultyUser(user)) return res.status(404).json({ error: 'Ответственный не найден' });
-    if (!realName || !username || !facultyId || !['faculty_responsible', 'faculty_helper'].includes(role)) {
+    if (textFieldError(realName, 200, true) || textFieldError(username, 64, true) || textFieldError(facultyId, 200, true)
+      || !['faculty_responsible', 'faculty_helper'].includes(role)) {
       return res.status(400).json({ error: 'Заполни имя, Telegram, факультет и роль' });
     }
-    const sanitizedUsername = username.startsWith('@') ? username : '@' + username;
+    const cleanUsername = username.trim();
+    const sanitizedUsername = cleanUsername.startsWith('@') ? cleanUsername : '@' + cleanUsername;
+    if (!/^@[a-zA-Z0-9_]{1,32}$/.test(sanitizedUsername)) return res.status(400).json({ error: 'Проверь Telegram username: нужен формат @username.' });
     const duplicate = state.users.find((u) => u.id !== userId && u.username.toLowerCase() === sanitizedUsername.toLowerCase());
     if (duplicate) {
       return res.status(400).json({ error: 'Пользователь с таким Telegram username уже есть' });
     }
+    const access = state.settings?.facultyModule?.accessByUser[user.id];
+    if (access) {
+      // Compatibility window: old forms have no access version or stable role IDs.
+      // New clients use PATCH membership with an explicit version/key instead.
+      const module = state.settings!.facultyModule!;
+      if (!Array.isArray(competencies) || !competencies.length || competencies.some(item => typeof item !== 'string')
+        || new Set(competencies).size !== competencies.length) {
+        return res.status(400).json({ error: 'Выбери хотя бы одну роль участника.' });
+      }
+      const roles = competencies.map(label => module.roleCatalog.find(item => item.label === label));
+      if (roles.some(item => !item)) return res.status(409).json({ error: 'Каталог ролей изменился. Обнови карточку участника.' });
+      try {
+        applyFacultyCommand(state, { kind: 'member', userId: requesterId }, `legacy-membership:${crypto.randomUUID()}`, {
+          type: 'membership.update', userId: user.id, expectedVersion: access.version, facultyId,
+          roleIds: roles.map(item => item!.id), primaryRoleId: roles[0]!.id,
+        });
+        const updated = state.users.find(item => item.id === userId)!;
+        updated.realName = realName.trim();
+        updated.username = sanitizedUsername;
+        updated.role = role;
+        if (!saveDatabase(state)) return res.status(503).json({ error: 'Не удалось надёжно сохранить изменение. Повторите позже.' });
+        return res.json({ success: true, user: updated });
+      } catch (error) {
+        if (error instanceof FacultyCommandError) return res.status(error.status).json({ error: error.message });
+        return databaseMutationErrorResponse(res, error);
+      }
+    }
     const cleanCompetencies = Array.isArray(competencies)
       ? competencies.filter((item: string) => state.facultyCompetencies?.includes(item))
       : [];
-    user.realName = realName;
+    user.realName = realName.trim();
     user.username = sanitizedUsername;
     user.role = role;
     user.facultyId = facultyId;
@@ -6049,6 +6897,7 @@ async function startServer() {
     if (task.creatorId !== requesterId && !isAdminUser(state, requesterId)) {
       return res.status(403).json({ error: 'Редактировать задачу может автор или админ' });
     }
+    if (rejectReviewedTaskMutation(res, task)) return;
     if (version !== undefined && Number(version) !== Number(task.version || 1)) {
       return res.status(409).json({ error: 'Задача уже изменилась. Обновите данные и повторите правку.' });
     }
@@ -6457,14 +7306,16 @@ async function startServer() {
 
     const recipients = meetingRecipientIds(state, meeting);
     previousRecipientIds.forEach((id) => recipients.add(id));
-    const updateText = meetingUpdateText(previousMeeting, meeting, state);
+    const changes = meetingChanges(previousMeeting, meeting, state);
     if (!saveDatabase(state, { changedMeetingIds: [meeting.id] })) return res.status(503).json({ error: 'Не удалось надёжно сохранить встречу. Повторите позже.' });
-    if (!updateText.endsWith('*Что изменилось:*\n')) {
+    if (changes.length) {
+      const updateText = `${meetingKindText(meeting.kind).updated}: *${meeting.title}*\n${meetingDetailLines(meeting, meetingDetailRows(meeting, state))}\n\n*Что изменилось:*\n${changes.map(([label, value]) => `❗${label}: ${value}`).join('\n')}`;
       await notifyMeetingRecipients(
         state,
         recipients,
         updateText,
         'meeting_updated',
+        renderRichMeeting(meeting.kind, meeting.title, { event: 'updated', changes }),
         (userId) => meetingRsvpButtons(meeting, userId),
       );
     }
@@ -6490,6 +7341,7 @@ async function startServer() {
       recipients,
       `${meetingKindText(meeting.kind).cancelled}\n\n${meeting.title}\nДата: ${formatMeetingDate(meeting.date)}\nВремя: ${meeting.time}`,
       'meeting_cancelled',
+      renderRichMeeting(meeting.kind, meeting.title, { event: 'cancelled', date: formatMeetingDate(meeting.date), time: meeting.time }),
     );
     await syncPersistedMeetingCalendar(meeting.id);
     res.json({ success: true, meeting: loadDatabase().meetings.find((item) => item.id === meeting.id) || meeting });
@@ -6615,6 +7467,7 @@ async function startServer() {
         if (task.creatorId !== requesterId && !isAdminUser(state, requesterId)) {
           throw new DatabaseMutationError(403, 'Редактировать задачу может автор или администратор');
         }
+        assertLegacyTaskCommand(task);
         if (version !== undefined && Number(version) !== Number(task.version || 1)) {
           throw new DatabaseMutationError(409, 'Задача уже изменилась. Обновите данные и повторите действие.');
         }
@@ -6704,6 +7557,7 @@ async function startServer() {
     if ((side === 'coordinator' && !isCoordinator) || (side === 'executor' && !isExecutor)) {
       return res.status(403).json({ error: 'Нет доступа к этому комментарию' });
     }
+    if (rejectReviewedTaskMutation(res, task)) return;
     const cleanText = String(text || '').trim().slice(0, 2_000);
     if (!cleanText) return res.status(400).json({ error: 'Напиши комментарий перед сохранением' });
     const createdAt = new Date().toISOString();
@@ -6752,6 +7606,7 @@ async function startServer() {
     if (task.creatorId !== requester.id && requester.role !== 'admin') {
       return res.status(403).json({ error: 'Удалить задачу может только её автор или администратор' });
     }
+    if (rejectReviewedTaskMutation(res, task)) return;
     if (task.status === 'cancelled') return res.json({ success: true, task });
 
     const recipientIds = assignedIds(task).filter((id) => id !== requester.id);
@@ -6894,15 +7749,18 @@ async function startServer() {
     if (task.creatorId !== requesterId && !isAdminUser(state, requesterId)) {
       return res.status(403).json({ error: 'Отправить напоминание может автор или администратор' });
     }
+    if (rejectReviewedTaskMutation(res, task)) return;
     const recipientIds = assignedIds(task);
     if (!recipientIds.length) return res.status(400).json({ error: 'Сначала назначь исполнителей' });
-    const text = `Напоминание по задаче:\n\n${taskDetailsText(task, state)}`;
-    const sendPlans: Array<{ target: User; messageId: string }> = [];
+    const sendPlans: Array<{ target: User; dedupeKey: string; text: string }> = [];
     for (const id of recipientIds) {
       const target = state.users.find((user) => user.id === id);
       if (!target || !isUserActive(target)) continue;
       if (!state.messages[target.id]) state.messages[target.id] = [];
       const messageId = `task_manual_reminder_${crypto.randomUUID()}`;
+      const context = taskReminderContext(task, undefined, target);
+      if (!canDeliverTaskReminder(state, context)) continue;
+      const text = taskReminderText(task, state, target, false);
       state.messages[target.id].push({
         id: messageId,
         userId: target.id,
@@ -6911,12 +7769,12 @@ async function startServer() {
         timestamp: new Date().toISOString(),
         buttons: [{ text: 'Открыть задачи', action: 'open_tasks' }],
       });
-      if (target.telegramId) sendPlans.push({ target, messageId });
+      if (target.telegramId) sendPlans.push({ target, dedupeKey: taskReminderDeliveryKey(context), text });
     }
     if (!saveDatabase(state)) return res.status(503).json({ error: 'Не удалось надёжно сохранить уведомления. Повторите позже.' });
-    const delivery = await Promise.allSettled(sendPlans.map(({ target, messageId }) => sendTaskTelegramMessage(
+    const delivery = await Promise.allSettled(sendPlans.map(({ target, dedupeKey, text }) => sendTaskTelegramMessage(
       target.telegramId!, text, [{ text: 'Открыть задачи', action: 'open_tasks' }], false, target,
-      { dedupeKey: messageId, category: 'task_reminder' },
+      { dedupeKey, category: 'task_reminder' },
     )));
     const delivered = delivery.filter((result) => result.status === 'fulfilled' && result.value).length;
     res.json({ success: true, queued: sendPlans.length, delivered });
@@ -6933,6 +7791,7 @@ async function startServer() {
         const user = state.users.find((item) => item.id === userId);
         if (!task) throw new DatabaseMutationError(404, 'Задача не найдена');
         if (!user) throw new DatabaseMutationError(404, 'Пользователь не найден');
+        assertLegacyTaskCommand(task);
         if (task.status !== 'open') throw new DatabaseMutationError(409, 'Задача уже занята');
         task.assignedTo = [userId];
         task.status = 'assigned';
@@ -7026,6 +7885,7 @@ async function startServer() {
         if (requester.role !== 'admin' && !assignedIds(task).includes(requester.id)) {
           throw new DatabaseMutationError(403, 'Изменить статус может исполнитель или администратор');
         }
+        assertLegacyTaskCommand(task);
         const parsedTimeSpent = Number(timeSpentMinutes);
         if (timeSpentMinutes !== undefined && (!Number.isFinite(parsedTimeSpent) || parsedTimeSpent <= 0 || parsedTimeSpent > 60000)) {
           throw new DatabaseMutationError(400, 'Время выполнения должно быть больше нуля');
@@ -7117,6 +7977,7 @@ async function startServer() {
       const committed = mutateDatabaseAtomically((state) => {
         if (!isAdminUser(state, req.body.requesterId)) throw new DatabaseMutationError(403, 'Только админ может управлять архивом задач');
         const currentIds = state.tasks.filter((task) => task.status === 'completed' || task.status === 'cancelled').map((task) => task.id).sort();
+        assertLegacyTaskArchive(state.tasks.filter(task => task.status === 'completed' || task.status === 'cancelled'));
         if (JSON.stringify(currentIds) !== JSON.stringify(expectedIds)) {
           throw new DatabaseMutationError(409, 'Состав архива изменился. Обновите предварительный просмотр и повторите действие.');
         }
@@ -7147,6 +8008,7 @@ async function startServer() {
       const committed = mutateDatabaseAtomically((state) => {
         if (!isAdminUser(state, req.body.requesterId)) throw new DatabaseMutationError(403, 'Только админ может выполнять сезонный сброс');
         if (req.body.confirmation !== 'СБРОСИТЬ СЕЗОН') throw new DatabaseMutationError(400, 'Введите точную фразу подтверждения: СБРОСИТЬ СЕЗОН');
+        assertLegacyTaskArchive(state.tasks);
         const currentIds = state.tasks.map((task) => task.id).sort();
         if (JSON.stringify(currentIds) !== JSON.stringify(expectedIds)) {
           throw new DatabaseMutationError(409, 'Состав задач изменился. Обновите предварительный просмотр и повторите действие.');
@@ -7394,7 +8256,7 @@ async function startServer() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           menu_button: webAppUrl
-            ? { type: 'web_app', text: 'Начать', web_app: { url: webAppUrl } }
+            ? { type: 'web_app', text: WEB_APP_MENU_LABEL, web_app: { url: webAppUrl } }
             : { type: 'commands' },
         })
       });
@@ -7438,14 +8300,15 @@ async function startServer() {
     let offset = 0;
 
     const poll = async () => {
+      if (isShuttingDown) return;
       try {
-        const allowedUpdates = encodeURIComponent(JSON.stringify(['message', 'callback_query', 'chat_member', 'my_chat_member']));
+        const allowedUpdates = encodeURIComponent(JSON.stringify(['message', 'callback_query', 'chat_member', 'my_chat_member', 'widget_query']));
         const response = await telegramFetch(`${tgApiBase}/bot${botToken}/getUpdates?offset=${offset}&timeout=30&allowed_updates=${allowedUpdates}`);
         if (!response.ok) {
           throw new Error(`HTTP status ${response.status}`);
         }
         const data = (await response.json()) as { ok: boolean; result: any[] };
-        if (data.ok && data.result.length > 0) {
+        if (!isShuttingDown && data.ok && data.result.length > 0) {
           data.result.forEach((update) => console.log(`[Long Polling] Received update: ${update.update_id}`));
           persistTelegramUpdates(data.result);
           offset = Math.max(...data.result.map((update) => Number(update.update_id))) + 1;
@@ -7459,7 +8322,7 @@ async function startServer() {
       }
 
       // Schedule the next polling cycle.
-      setTimeout(poll, 200);
+      if (!isShuttingDown) setTimeout(poll, 200);
     };
 
     poll();
@@ -7479,7 +8342,7 @@ async function startServer() {
     sendTaskReminders().catch((error) => console.error('Task reminder check failed:', error));
     flushPendingImportantNotifications().catch((error) => console.error('Notification delivery flush failed:', error));
     const timerSettings = databaseStateCache?.settings;
-    const channels = knownTimerChannels(timerSettings?.timerChannels || [], timerSettings?.telegramInbox || []);
+    const channels = knownTimerChannels(timerSettings?.timerChannels || [], inboxStore?.entries() || timerSettings?.telegramInbox || []);
     if (JSON.stringify(channels) !== JSON.stringify(timerSettings?.timerChannels || [])) {
       try {
         mutateDatabaseAtomically(state => channels.forEach(channel => upsertTimerChannel(state, channel)));
@@ -7587,6 +8450,7 @@ async function startServer() {
         databaseSheetsFlushTimer = null;
       }
       const persistenceDrain = (async () => {
+        await telegramInboxFlushPromise?.catch(error => console.error('Telegram inbox shutdown drain failed:', error));
         await flushDatabaseSheetsSnapshots();
         return !pendingDatabaseSheetsState;
       })();
@@ -7613,7 +8477,7 @@ async function startServer() {
 
 startServer().catch((error) => {
   console.error('Server startup failed:', error);
-  process.exitCode = 1;
+  process.exit(1);
 });
 
 

@@ -1,0 +1,81 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { prepareIdentityRestoreBundle } from './prepare-identity-restore.js';
+import { consumeTelegramInvite, issueTelegramInvite, TelegramIdentityError } from '../src/telegramIdentity.js';
+import type { SimulationState } from '../src/types.js';
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'megabot-restore-bundle-'));
+const now = new Date('2026-10-23T12:00:00.000Z');
+const state: SimulationState = { users: [
+  { id: 'admin', username: '@admin', realName: 'PRIVATE NAME', avatarSeed: 'a', role: 'admin', registered: true, telegramId: '100' },
+  { id: 'invitee', username: '@invited', realName: 'PRIVATE INVITEE', avatarSeed: 'i', role: 'organizer', registered: false },
+], tasks: [], meetings: [], availabilities: {}, messages: {} };
+const invite = issueTelegramInvite(state, 'admin', 'invitee', 0, now);
+const input = path.join(root, 'backup.json'), output = path.join(root, 'prepared');
+const raw = JSON.stringify(state);
+fs.writeFileSync(input, raw);
+const mtime = fs.statSync(input).mtimeMs;
+const manifest = prepareIdentityRestoreBundle(input, output);
+assert.equal(manifest.approvedForRestore, false);
+assert.equal(manifest.revokedInvites, 1);
+assert.equal(JSON.stringify(manifest).includes('PRIVATE'), false);
+assert.equal(JSON.stringify(manifest).includes(invite.token), false);
+assert.equal(fs.readFileSync(input, 'utf8'), raw);
+assert.equal(fs.statSync(input).mtimeMs, mtime);
+const digest = (file: string) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+assert.equal(digest(input), manifest.sourceSha256);
+assert.equal(digest(path.join(output, 'database.json')), manifest.databaseSha256);
+assert.equal(digest(path.join(output, 'sessions.json')), manifest.sessionsSha256);
+assert.deepEqual(JSON.parse(fs.readFileSync(path.join(output, 'sessions.json'), 'utf8')), { version: 1, sessions: [] });
+const restored = JSON.parse(fs.readFileSync(path.join(output, 'database.json'), 'utf8'));
+assert.throws(() => consumeTelegramInvite(restored, invite.token, '200', 'invited', now), error => error instanceof TelegramIdentityError && error.status === 403);
+assert.throws(() => prepareIdentityRestoreBundle(input, output), /new directory/);
+assert.equal(digest(path.join(output, 'database.json')), manifest.databaseSha256);
+const invalid = path.join(root, 'invalid.json');
+fs.writeFileSync(invalid, JSON.stringify({ users: [], tasks: [], meetings: [], settings: { facultyModule: { version: 999 } } }));
+const failedOutput = path.join(root, 'failed');
+assert.throws(() => prepareIdentityRestoreBundle(invalid, failedOutput));
+assert.equal(fs.existsSync(failedOutput), false);
+assert.equal(fs.readdirSync(root).some(name => name.startsWith('.restore-preparation-')), false);
+const corruptUtf8 = path.join(root, 'corrupt-utf8.json');
+const corruptBytes = Buffer.from(raw);
+corruptBytes[corruptBytes.indexOf('PRIVATE NAME')] = 0xff;
+fs.writeFileSync(corruptUtf8, corruptBytes);
+assert.throws(() => prepareIdentityRestoreBundle(corruptUtf8, path.join(root, 'corrupt-prepared')));
+assert.equal(fs.existsSync(path.join(root, 'corrupt-prepared')), false);
+assert.deepEqual(fs.readFileSync(corruptUtf8), corruptBytes);
+const bomInput = path.join(root, 'bom.json');
+fs.writeFileSync(bomInput, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(raw)]));
+assert.equal(prepareIdentityRestoreBundle(bomInput, path.join(root, 'bom-prepared')).revokedInvites, 1);
+const write = fs.writeFileSync;
+let stagedWrites = 0;
+try {
+  fs.writeFileSync = ((...args: Parameters<typeof fs.writeFileSync>) => {
+    if (String(args[0]).includes('.restore-preparation-') && ++stagedWrites === 2) throw new Error('Synthetic staged write failure');
+    return write(...args);
+  }) as typeof fs.writeFileSync;
+  assert.throws(() => prepareIdentityRestoreBundle(input, path.join(root, 'interrupted')), /Synthetic/);
+} finally { fs.writeFileSync = write; }
+assert.equal(fs.existsSync(path.join(root, 'interrupted')), false);
+assert.equal(fs.readdirSync(root).some(name => name.startsWith('.restore-preparation-')), false);
+assert.equal(fs.readFileSync(input, 'utf8'), raw);
+const cli = fileURLToPath(new URL('./prepare-identity-restore.ts', import.meta.url));
+const goodCli = spawnSync(process.execPath, ['--import', 'tsx', cli, input, path.join(root, 'cli-prepared')], { encoding: 'utf8' });
+assert.equal(goodCli.status, 0, goodCli.stderr);
+assert.equal(JSON.parse(goodCli.stdout).approvedForRestore, false);
+assert.ok(!goodCli.stdout.includes('PRIVATE') && !goodCli.stdout.includes(invite.token));
+const badCli = spawnSync(process.execPath, ['--import', 'tsx', cli, invalid, path.join(root, 'cli-invalid')], { encoding: 'utf8' });
+assert.equal(badCli.status, 1);
+assert.equal(badCli.stdout, '');
+assert.match(badCli.stderr, /Raw data is not printed/);
+const corruptCli = spawnSync(process.execPath, ['--import', 'tsx', cli, corruptUtf8, path.join(root, 'cli-corrupt')], { encoding: 'utf8' });
+assert.equal(corruptCli.status, 1);
+assert.equal(corruptCli.stdout, '');
+assert.ok(!corruptCli.stderr.includes('PRIVATE'));
+assert.equal(fs.existsSync(path.join(root, 'cli-corrupt')), false);
+console.log('Offline restore bundle passed: source immutability, atomic artifact publication, hashes, invite revocation, no overwrite and invalid schema refusal; no runtime restore performed.');

@@ -8,6 +8,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// Optional isolated extracted candidate: prevents workspace dev dependencies from masking a broken production install.
+const runtimeRoot = process.argv[2] ? path.resolve(process.argv[2]) : repoRoot;
 const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'megabot-readiness-'));
 const invalidDatabasePath = path.join(tempRoot, 'database-is-a-directory');
 await mkdir(invalidDatabasePath);
@@ -22,10 +24,12 @@ const port = await new Promise((resolve, reject) => {
   });
 });
 
-const app = spawn(process.execPath, [path.join(repoRoot, 'dist', 'server.cjs')], {
-  cwd: repoRoot,
+const app = spawn(process.execPath, [path.join(runtimeRoot, 'dist', 'server.cjs')], {
+  cwd: runtimeRoot,
   env: {
     ...process.env,
+    NODE_PATH: '',
+    NODE_OPTIONS: '',
     NODE_ENV: 'production',
     ALLOW_LOCAL_PREVIEW: 'false',
     PORT: String(port),

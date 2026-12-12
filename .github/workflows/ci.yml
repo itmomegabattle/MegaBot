@@ -60,7 +60,7 @@ jobs:
           retention-days: 14
 
   java-backend:
-    if: github.event_name == 'workflow_dispatch' && inputs.verify_java
+    if: (github.event_name == 'workflow_dispatch' && inputs.verify_java) || (github.event_name == 'push' && github.ref == 'refs/heads/wonker/b10-java-release-ci')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -77,8 +77,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
-      - name: Isolated Compose readiness and restart drill
-        run: node ../scripts/verify-java-compose.mjs
+      - name: Isolated Compose readiness, backup restore and restart drill
+        run: node ../scripts/verify-java-compose.mjs --restore
       - uses: actions/upload-artifact@v4
         if: always()
         with:

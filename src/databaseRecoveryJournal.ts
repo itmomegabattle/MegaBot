@@ -1,3 +1,5 @@
+import { StorageFormatError, validateFacultyModule, validateFacultyTaskBatchLinks } from './facultyModule.js';
+import { validateFacultyTaskWorkflows } from './facultyTaskWorkflow.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -45,6 +47,9 @@ export function writeDatabaseRecoveryRecord(
   retention = 20,
   now = new Date(),
 ) {
+  validateFacultyModule(state.settings?.facultyModule);
+  validateFacultyTaskWorkflows(state.tasks);
+  validateFacultyTaskBatchLinks(state);
   const revision = Math.max(0, Number(state.settings?.databaseRevision || 0));
   const stateChecksum = checksum(state);
   const record: DatabaseRecoveryRecord = {
@@ -91,8 +96,12 @@ export function readLatestDatabaseRecoveryRecord(directory: string): DatabaseRec
       if (record.format !== 1 || !record.state || !Number.isFinite(record.revision)) continue;
       if (record.revision !== Math.max(0, Number(record.state.settings?.databaseRevision || 0))) continue;
       if (record.checksum !== checksum(record.state)) continue;
+      validateFacultyModule(record.state.settings?.facultyModule);
+      validateFacultyTaskWorkflows(record.state.tasks);
+      validateFacultyTaskBatchLinks(record.state);
       return record;
-    } catch {
+    } catch (error) {
+      if (error instanceof StorageFormatError) throw error;
       // A corrupt newest record must not hide an older verified recovery point.
     }
   }

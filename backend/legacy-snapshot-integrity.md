@@ -479,6 +479,15 @@ apply/replay/conflict policy, counts/canonical hashes и Java/frontend parity.
 
 ## Versioned private-safe preflight report —18.10.2026
 
+Для повторной проверки сохранённого отчёта передать исходные байты архива и
+добавить к обычной команде `--verify-report REPORT_JSON --archive-file-checksum FILE_SHA256`.
+SHA-256 файла брать из `legacy_snapshot_sources.file_checksum` выбранного
+архива, ожидаемые ревизию и контрольную сумму состояния — из согласованного
+источника. CLI заново запускает Node preflight, проверяет SHA-256 файла и
+сравнивает все поля сохранённого отчёта с пересчитанными. При совпадении выводит
+пересчитанный отчёт. При расхождении возвращает код ошибки без содержимого файлов.
+Подтверждение источника метаданных и запись результата в журнал PostgreSQL остаются открыты.
+
 CLI теперь выдаёт `format=legacy-preflight-v1` через явный allowlist
 `legacyPreflightReport`, а не rest/spread после исключения известных raw полей.
 Добавление внутренней projection в inspector больше не публикует её автоматически.

@@ -4,7 +4,7 @@ import { cpSync, linkSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync }
 import { execFileSync, spawnSync } from 'node:child_process';
 import path from 'node:path';
 
-const candidate = JSON.parse(readFileSync('output/node-release-isolation-package.json', 'utf8'));
+const candidate = JSON.parse(readFileSync(process.argv[2] || 'output/node-release-isolation-package.json', 'utf8'));
 const directory = mkdtempSync(path.resolve('.tmp/releases/archive-negative-'));
 const verifier = path.resolve('scripts/verify-node-release.mjs');
 execFileSync(process.execPath, [verifier, candidate.archive], { stdio: 'pipe' });

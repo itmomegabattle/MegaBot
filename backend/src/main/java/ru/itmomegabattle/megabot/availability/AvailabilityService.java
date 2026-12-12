@@ -15,6 +15,7 @@ import java.util.Set;
 import java.util.UUID;
 
 import org.springframework.http.HttpStatus;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -24,7 +25,7 @@ import ru.itmomegabattle.megabot.common.ApiException;
 import ru.itmomegabattle.megabot.common.AuditWriter;
 
 @Service
-class AvailabilityService {
+public class AvailabilityService {
 
 	static final ZoneId PROJECT_ZONE = ZoneId.of("Europe/Moscow");
 
@@ -32,6 +33,8 @@ class AvailabilityService {
 	private final AvailabilitySettingsService settingsService;
 	private final Clock clock;
 	private final AuditWriter audit;
+	@Value("${megabot.sheets.availability-export-enabled:false}")
+	private boolean sheetsExportEnabled;
 
 	AvailabilityService(JdbcClient jdbc, AvailabilitySettingsService settingsService, Clock clock, AuditWriter audit) {
 		this.jdbc = jdbc;
@@ -42,7 +45,10 @@ class AvailabilityService {
 
 	@Transactional(readOnly = true)
 	AvailabilityController.AvailabilityResponse get(AuthenticatedUser actor, String requestedUserId) {
-		var userId = resolveUser(actor, requestedUserId);
+		return readAvailability(resolveUser(actor, requestedUserId));
+	}
+
+	private AvailabilityController.AvailabilityResponse readAvailability(String userId) {
 		var settings = settingsService.get();
 		var starts = horizon(settings.weekCount());
 		var first = starts.getFirst();
@@ -80,7 +86,11 @@ class AvailabilityService {
 			String requestedUserId,
 			LocalDate weekStart,
 			AvailabilityController.SaveWeekRequest request) {
-		var userId = resolveUser(actor, requestedUserId);
+		return replaceWeek(actor.id(), resolveUser(actor, requestedUserId), weekStart, request);
+	}
+
+	private AvailabilityController.WeekView replaceWeek(String actorId, String userId, LocalDate weekStart,
+			AvailabilityController.SaveWeekRequest request) {
 		// A week row does not exist on first save: lock its stable parent before reading its version.
 		jdbc.sql("select id from users where id=:id for no key update").param("id",userId).query(String.class).optional()
 				.orElseThrow(()->new ApiException(HttpStatus.NOT_FOUND,"user_not_found","Участник не найден"));
@@ -116,10 +126,73 @@ class AvailabilityService {
 				}
 			}
 		}
-		audit.write(actor.id(), "availability_week", weekId, "replaced", Map.of(
+		audit.write(actorId, "availability_week", weekId, actorId == null ? "sheets_imported" : "replaced", Map.of(
 				"userId", userId, "weekStart", weekStart.toString(), "outOfWeek", request.outOfWeek(), "version", nextVersion));
-		return get(actor, userId).weeks().stream().filter(week -> week.weekStart().equals(weekStart)).findFirst().orElseThrow();
+		if (sheetsExportEnabled) {
+			jdbc.sql("""
+					insert into integration_jobs(id,provider,entity_type,entity_id,entity_version,payload,available_at,status)
+					values (:id,'google_sheets','availability_export',:weekId,:version,
+						jsonb_build_object('userId',cast(:user as text),'weekStart',cast(:week as text)),clock_timestamp(),'pending')
+					on conflict (provider,entity_type,entity_id,entity_version) do nothing
+					""").param("id", "sheets_" + UUID.randomUUID()).param("weekId", weekId)
+					.param("version", nextVersion).param("user", userId).param("week", weekStart).update();
+		}
+		return readAvailability(userId).weeks().stream().filter(week -> week.weekStart().equals(weekStart)).findFirst().orElseThrow();
 	}
+	@Transactional(readOnly = true)
+	public Map<LocalDate, SheetsDay> readSheetsDays(String userId) {
+		var days = new LinkedHashMap<LocalDate, SheetsDay>();
+		for (var week : readAvailability(userId).weeks()) {
+			for (int offset = 0; offset < 7; offset++) {
+				days.put(week.weekStart().plusDays(offset), new SheetsDay(
+						week.outOfWeek() ? "out_of_week" : "unanswered", week.version(), List.of()));
+			}
+			week.days().forEach(day -> days.put(day.date(),
+					new SheetsDay(day.status(), week.version(), day.startMinutes())));
+		}
+		return Map.copyOf(days);
+	}
+
+	public record SheetsDay(String status, long weekVersion, List<Integer> startMinutes) {}
+
+	/** Input is a normalized, versioned patch from the Sheets import worker. */
+	@Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+	public void applySheetsWeek(String userId, LocalDate weekStart, long expectedVersion,
+			Map<LocalDate, List<Integer>> coveredDays,
+			Map<LocalDate, List<Integer>> sheetBaseline) {
+		jdbc.sql("""
+				select id from users where id=:id and active and role in ('admin','organizer') for no key update
+				""").param("id", userId).query(String.class).optional()
+				.orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "user_not_found", "Участник не найден"));
+		var current = readAvailability(userId).weeks().stream().filter(week -> week.weekStart().equals(weekStart))
+				.findFirst().orElseThrow(() -> new ApiException(HttpStatus.BAD_REQUEST, "invalid_week", "Неделя вне диапазона"));
+		if (current.version() != expectedVersion) {
+			throw new ApiException(HttpStatus.CONFLICT, "stale_version", "Эта неделя уже изменена. Обновите данные.");
+		}
+		var days = new java.util.TreeMap<LocalDate, AvailabilityController.DayMutation>();
+		current.days().forEach(day -> days.put(day.date(),
+				new AvailabilityController.DayMutation(day.date(), day.status(), day.startMinutes())));
+		for (var baseline : sheetBaseline.entrySet()) {
+			var day = days.get(baseline.getKey());
+			var slots = day == null ? List.<Integer>of() : day.startMinutes();
+			if (current.outOfWeek() || day != null && "unavailable".equals(day.status())
+					|| !slots.equals(baseline.getValue())) {
+				throw new ApiException(HttpStatus.CONFLICT, "stale_version", "Исходные слоты в таблице устарели.");
+			}
+		}
+		coveredDays.forEach((date, minutes) -> {
+			var prior = days.get(date);
+			var status = minutes.isEmpty() ? prior != null && "unavailable".equals(prior.status())
+					? "unavailable" : "unanswered" : "available";
+			days.put(date, new AvailabilityController.DayMutation(date, status, List.copyOf(minutes)));
+		});
+		var retained = List.copyOf(days.values());
+		var original = current.days().stream().map(day -> new AvailabilityController.DayMutation(
+				day.date(), day.status(), day.startMinutes())).toList();
+		if (retained.equals(original)) return;
+		replaceWeek(null, userId, weekStart, new AvailabilityController.SaveWeekRequest(false, retained, expectedVersion));
+	}
+
 
 	@Transactional(readOnly = true)
 	List<SlotSuggestionEngine.Suggestion> suggestions(AvailabilityController.SuggestionRequest request) {

@@ -15,7 +15,7 @@ public interface TelegramTransport {
 		if(!payload.has("operation"))return "send";
 		if(payload.path("operation").isString()) {
 			var op=payload.path("operation").asText();var command=payload.path("command").asText();
-			if(op.equals("edit") && (command.equals("slot_callback") || command.equals("meeting_callback")) || op.equals("ack") && command.equals("callback_ack"))return op;
+			if(op.equals("edit") && (command.equals("slot_callback") || command.equals("meeting_callback") || command.equals("group_checkin_edit")) || op.equals("ack") && (command.equals("callback_ack") || command.equals("group_checkin_ack")))return op;
 			if(op.equals("delete") && command.equals("slot_panel_delete"))return op;
 		}
 		throw new IllegalArgumentException("invalid_telegram_operation");
@@ -42,24 +42,34 @@ public interface TelegramTransport {
 	}
 	record Edit(long chatId,long messageId,String text,InlineKeyboard keyboard) {
 		public Edit {
-			if(chatId<1 || messageId<1 || keyboard==null)throw new IllegalArgumentException("invalid_panel_edit");
+			if(chatId==0 || messageId<1 || keyboard==null || (chatId<0 && (keyboard.rows().size()!=1 || keyboard.rows().getFirst().size()!=1 || !keyboard.rows().getFirst().getFirst().callbackData().matches("gc:[0-9]{1,19}"))))throw new IllegalArgumentException("invalid_panel_edit");
 			new Message(chatId,null,text,false,null,keyboard);
 		}
 	}
 	record Acknowledgement(long chatId,String callbackId,String text) {
 		public Acknowledgement {
-			if(chatId<1 || callbackId==null || callbackId.isBlank() || callbackId.getBytes(java.nio.charset.StandardCharsets.UTF_8).length>256
+			if(chatId==0 || callbackId==null || callbackId.isBlank() || callbackId.getBytes(java.nio.charset.StandardCharsets.UTF_8).length>256
 					|| !java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(callbackId) || text==null || text.length()>200)
 				throw new IllegalArgumentException("invalid_callback_ack");
 		}
 	}
-	record Message(long chatId,Long threadId,String text,boolean silent,ReplyKeyboard keyboard,InlineKeyboard inlineKeyboard) {
+	record Message(long chatId,Long threadId,String text,boolean silent,ReplyKeyboard keyboard,InlineKeyboard inlineKeyboard,boolean html) {
+		public Message(long chatId,Long threadId,String text,boolean silent,ReplyKeyboard keyboard,InlineKeyboard inlineKeyboard) {
+			this(chatId,threadId,text,silent,keyboard,inlineKeyboard,false);
+		}
 		public Message(long chatId,Long threadId,String text,boolean silent) { this(chatId,threadId,text,silent,null,null); }
 		public Message(long chatId,Long threadId,String text,boolean silent,ReplyKeyboard keyboard) { this(chatId,threadId,text,silent,keyboard,null); }
 		public Message {
 			if(chatId==0 || threadId!=null && threadId<1 || text==null || text.isBlank() || text.length()>4000)
 				throw new IllegalArgumentException("invalid_telegram_message");
-			if((keyboard!=null || inlineKeyboard!=null) && (chatId<1 || threadId!=null))throw new IllegalArgumentException("invalid_keyboard_target");
+			if (chatId < 1 || threadId != null) {
+				boolean groupCheckin = chatId < 0 && inlineKeyboard != null && inlineKeyboard.rows().size() == 1
+						&& inlineKeyboard.rows().getFirst().size() == 1
+						&& inlineKeyboard.rows().getFirst().getFirst().callbackData().matches("gc:[0-9]{1,19}");
+				if (keyboard != null || (inlineKeyboard != null && !groupCheckin))
+					throw new IllegalArgumentException("invalid_keyboard_target");
+			}
+			if(html && (chatId>0 || keyboard!=null || inlineKeyboard!=null)) throw new IllegalArgumentException("invalid_html_group_target");
 			if(keyboard!=null && inlineKeyboard!=null)throw new IllegalArgumentException("conflicting_keyboards");
 		}
 		/** One shared strict parser for planner and sender; no arbitrary Bot API fields. */

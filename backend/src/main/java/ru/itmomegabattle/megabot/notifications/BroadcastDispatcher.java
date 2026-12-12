@@ -110,9 +110,13 @@ public final class BroadcastDispatcher implements SmartLifecycle {
 			var root=json.readTree(lease.payload());var text=root.path("text");
 			var operation=TelegramTransport.operation(root);
 			if(!operation.equals("delete") && !text.isString())throw new IllegalArgumentException("invalid_broadcast_payload");
-			if(!operation.equals("send") && (lease.threadId()!=null || lease.silent() || !operation.equals("delete") && lease.commandReplyOutboxId()==null))throw new IllegalArgumentException("invalid_operation_source");
+			if(!operation.equals("send") && ((lease.threadId()!=null && !"group_checkin_ack".equals(root.path("command").asText()) && !"group_checkin_edit".equals(root.path("command").asText())) || lease.silent() || !operation.equals("delete") && lease.commandReplyOutboxId()==null))throw new IllegalArgumentException("invalid_operation_source");
 			if(operation.equals("delete"))deletion=TelegramTransport.deletionFrom(lease.chatId(),root);
 			else if(operation.equals("ack"))ack=TelegramTransport.ackFrom(lease.chatId(),root);
+			else if (lease.commandReplyOutboxId()!=null && root.path("command").asText().startsWith("group_")
+					&& operation.equals("send") && !root.has("replyMarkup"))
+				message=new TelegramTransport.Message(lease.chatId(),lease.threadId(),text.asText(),lease.silent(),null,null,
+						root.path("command").asText().matches("group_all(?:_[a-z0-9_]{1,27})?|group_notice_text"));
 			else {
 				meetingMarkup=root.has("replyMarkup") && lease.commandReplyOutboxId()==null && queue.meetingMarkupAllowed(lease.id(),lease.token(),bot);
 				if(root.has("replyMarkup")!=(lease.commandReplyOutboxId()!=null || meetingMarkup))throw new IllegalArgumentException("invalid_keyboard_source");

@@ -6,7 +6,7 @@ import {
   readLatestDatabaseRecoveryRecord,
   writeDatabaseRecoveryRecord,
 } from '../src/databaseRecoveryJournal.js';
-import { exportStateToGoogleSheetsDatabase } from '../src/googleSheetsDatabase.js';
+import { exportStateToGoogleSheetsDatabase, writeGoogleSheetsDatabaseData } from '../src/googleSheetsDatabase.js';
 import type { SimulationState } from '../src/types.js';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'megabot-recovery-journal-'));
@@ -35,6 +35,33 @@ try {
   assert.throws(() => writeDatabaseRecoveryRecord(blockedPath, state(6, 'Ошибка')));
 
   const sheetsConfig = { spreadsheetId: 'test', credentialsFile: 'unused.json', enabled: true };
+  const largeRows = Array.from({ length: 100 }, (_, index) => [index, 'Ю🚀'.repeat(6000)]);
+  const upload = [{ range: "'snapshot'!A2", values: largeRows }, { range: "'meta'!A1:B3", values: [['key', 'value'], ['revision', 7], ['sync_state', 'ready']] }];
+  const beforeUpload = JSON.stringify(upload);
+  const bodies: { data: typeof upload }[] = [];
+  await writeGoogleSheetsDatabaseData(sheetsConfig, upload, async (_config, _path, init) => {
+    assert.ok(Buffer.byteLength(String(init?.body), 'utf8') < 2_000_000);
+    bodies.push(JSON.parse(String(init?.body))); return {};
+  });
+  assert.ok(bodies.length > 1);
+  const restoredRows: unknown[][] = [];
+  for (const [batchIndex, body] of bodies.entries()) for (const entry of body.data) {
+    if (entry.range.startsWith("'meta'!")) {
+      assert.equal(batchIndex, bodies.length - 1); assert.deepEqual(entry.values, upload[1].values);
+    } else {
+      const start = Number(entry.range.match(/!A(\d+)$/)![1]) - 2;
+      restoredRows.splice(start, entry.values.length, ...entry.values);
+    }
+  }
+  assert.deepEqual(restoredRows, largeRows); assert.equal(JSON.stringify(upload), beforeUpload);
+  let partialRequests = 0;
+  await assert.rejects(writeGoogleSheetsDatabaseData(sheetsConfig, upload, async (_config, _path, init) => {
+    partialRequests++;
+    assert.ok(!String(init?.body).includes('sync_state'), 'failed partial upload must not publish ready');
+    if (partialRequests === 2) throw new Error('partial upload failed');
+    return {};
+  }), /partial upload failed/);
+  assert.equal(partialRequests, 2);
   const originalTimeout = AbortSignal.timeout;
   const timeouts: number[] = [];
   try {

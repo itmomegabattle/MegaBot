@@ -1,3 +1,6 @@
+import { StorageFormatError, validateFacultyModule, validateFacultyTaskBatchLinks } from './facultyModule.js';
+import { validateFacultyTaskWorkflow, validateFacultyTaskWorkflows, FACULTY_TASK_STORAGE_LIMITS } from './facultyTaskWorkflow.js';
+import crypto from 'node:crypto';
 import { normalizeMeetingKind } from './meetingKind.js';
 import { normalizedMeetingRsvps } from './meetingRsvp.js';
 import { Meeting, SimulationState, Task, WorkEvent } from './types.js';
@@ -11,13 +14,13 @@ export type GoogleSheetsDatabaseConfig = {
 
 type SchemaSheet = { title: string; headers: string[] };
 
-export const DATABASE_SCHEMA_VERSION = 11;
+export const DATABASE_SCHEMA_VERSION = 14;
 
 const SCHEMA: SchemaSheet[] = [
   { title: 'meta', headers: ['key', 'value'] },
   { title: 'snapshot', headers: ['chunk_index', 'data'] },
   { title: 'events', headers: ['id', 'name', 'description', 'starts_at', 'ends_at', 'status', 'created_at', 'created_by'] },
-  { title: 'users', headers: ['id', 'telegram_id', 'username', 'real_name', 'role', 'registered', 'birthday', 'competencies_json', 'primary_competency', 'faculty_id', 'joined_at', 'last_seen_at', 'avatar_seed'] },
+  { title: 'users', headers: ['id', 'telegram_id', 'username', 'real_name', 'role', 'registered', 'birthday', 'competencies_json', 'primary_competency', 'faculty_id', 'joined_at', 'last_seen_at', 'avatar_seed', 'active', 'deactivated_at', 'deactivated_by', 'telegram_invite_hash', 'telegram_invite_expires_at', 'telegram_invite_version'] },
   { title: 'user_avatars', headers: ['user_id', 'chunk_index', 'data'] },
   { title: 'faculties', headers: ['id', 'name'] },
   { title: 'availability_weeks', headers: ['user_id', 'week_start', 'updated_at', 'hard_unavailable_days_json', 'out_week_indexes_json', 'week_versions_json'] },
@@ -26,6 +29,7 @@ const SCHEMA: SchemaSheet[] = [
   { title: 'meeting_participants', headers: ['meeting_id', 'user_id', 'kind'] },
   { title: 'tasks', headers: ['id', 'version', 'event_id', 'faculty_id', 'title', 'description', 'deadline', 'creator_id', 'competency', 'competencies_json', 'sow', 'status', 'priority', 'created_at', 'completed_at', 'time_spent_minutes', 'tips_json', 'cancelled_at', 'cancelled_by', 'assignment_mode', 'completed_by'] },
   { title: 'task_assignees', headers: ['task_id', 'user_id'] },
+  { title: 'task_workflows', headers: ['task_id', 'chunk_index', 'data_json'] },
   { title: 'task_comments', headers: ['task_id', 'user_id', 'executor_comment', 'coordinator_comment', 'completion_comment', 'updated_at', 'history_json'] },
   { title: 'task_reminders', headers: ['task_id', 'id', 'type', 'value', 'unit', 'sent_at', 'last_sent_at'] },
   { title: 'task_log', headers: ['Мероприятие', 'Блоки', 'Задача', 'Описание', 'ТЗ', 'Статус', 'Приоритет', 'Автор', 'Исполнители', 'Назначена', 'Дедлайн', 'Выполнена', 'Завершил', 'Режим', 'Затрачено, мин', 'Комментарии исполнителей', 'Комментарии координатора', 'Комментарии при завершении', 'Напоминания', 'ID'] },
@@ -82,6 +86,9 @@ const humanDateTime = (value: unknown) => {
 };
 
 export function encodeGoogleSheetsDatabaseSnapshot(state: SimulationState, chunkSize = 40_000) {
+  validateFacultyModule(state.settings?.facultyModule);
+  validateFacultyTaskWorkflows(state.tasks);
+  validateFacultyTaskBatchLinks(state);
   const serializedState = Buffer.from(JSON.stringify(state), 'utf8').toString('base64');
   const rows: unknown[][] = [];
   for (let offset = 0, index = 0; offset < serializedState.length; offset += chunkSize, index += 1) {
@@ -95,7 +102,18 @@ export function decodeGoogleSheetsDatabaseSnapshot(rows: Record<string, unknown>
     .sort((left, right) => Number(left.chunk_index) - Number(right.chunk_index))
     .map((row) => String(row.data || ''))
     .join('');
-  return snapshotText ? JSON.parse(Buffer.from(snapshotText, 'base64').toString('utf8')) as SimulationState : null;
+  const state = snapshotText ? JSON.parse(Buffer.from(snapshotText, 'base64').toString('utf8')) as SimulationState : null;
+  validateFacultyModule(state?.settings?.facultyModule);
+  validateFacultyTaskWorkflows(state?.tasks);
+  if (state) validateFacultyTaskBatchLinks(state);
+  return state;
+}
+
+function taskWorkflowsChecksum(tasks: Task[]) {
+  const entries = tasks.filter(task => task.facultyWorkflow !== undefined)
+    .map(task => [task.id, task.facultyWorkflow] as const)
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  return crypto.createHash('sha256').update(JSON.stringify(entries)).digest('hex');
 }
 
 async function metadata(config: GoogleSheetsDatabaseConfig) {
@@ -163,7 +181,7 @@ export async function initializeGoogleSheetsDatabase(config: GoogleSheetsDatabas
 function stateRows(state: SimulationState) {
   const snapshotRows = encodeGoogleSheetsDatabaseSnapshot(state);
   const eventRows = (state.events || []).map((item) => [item.id, item.name, item.description || '', item.startsAt || '', item.endsAt || '', item.status, item.createdAt, item.createdBy || '']);
-  const userRows = state.users.map((user) => [user.id, user.telegramId || '', user.username, user.realName, user.role, Boolean(user.registered), user.birthday || '', json(user.competencies || []), user.primaryCompetency || '', user.facultyId || '', user.joinedAt || '', user.lastSeenAt || '', user.avatarSeed]);
+  const userRows = state.users.map((user) => [user.id, user.telegramId || '', user.username, user.realName, user.role, Boolean(user.registered), user.birthday || '', json(user.competencies || []), user.primaryCompetency || '', user.facultyId || '', user.joinedAt || '', user.lastSeenAt || '', user.avatarSeed, user.active !== false && !user.deactivatedAt, user.deactivatedAt || '', user.deactivatedBy || '', user.telegramInviteHash || '', user.telegramInviteExpiresAt || '', user.telegramInviteVersion || 0]);
   const userAvatarRows = state.users.flatMap((user) => {
     const data = user.avatarDataUrl || '';
     const rows: unknown[][] = [];
@@ -239,7 +257,9 @@ function stateRows(state: SimulationState) {
   return new Map<string, unknown[][]>([
     ['snapshot', snapshotRows], ['events', eventRows], ['users', userRows], ['user_avatars', userAvatarRows], ['faculties', facultyRows], ['availability_weeks', availabilityWeekRows],
     ['availability_slots', availabilitySlotRows], ['meetings', meetingRows], ['meeting_participants', meetingParticipantRows],
-    ['tasks', taskRows], ['task_assignees', assigneeRows], ['task_comments', commentRows], ['task_reminders', reminderRows], ['task_log', taskLogRows],
+    ['tasks', taskRows], ['task_workflows', state.tasks.flatMap(task => task.facultyWorkflow
+      ? (json(task.facultyWorkflow).match(/[\s\S]{1,15000}/gu) || []).map((chunk, index) => [task.id, index, chunk]) : [])],
+    ['task_assignees', assigneeRows], ['task_comments', commentRows], ['task_reminders', reminderRows], ['task_log', taskLogRows],
     ['bot_messages', messageRows], ['settings', settingRows],
   ]);
 }
@@ -259,6 +279,8 @@ export async function exportStateToGoogleSheetsDatabase(
   const request = dependencies.request || googleSheetsApiRequest;
   const revision = Number(state.settings?.databaseRevision || 0);
   const rows = stateRows(state);
+  const settingsChecksum = crypto.createHash('sha256').update(json(state.settings || {})).digest('hex');
+  const workflowChecksum = taskWorkflowsChecksum(state.tasks);
   // Validate the entire payload before touching the remote copy; never truncate data.
   for (const [sheet, values] of rows) {
     values.forEach((row, rowIndex) => row.forEach((value, columnIndex) => {
@@ -268,7 +290,7 @@ export async function exportStateToGoogleSheetsDatabase(
   await initialize(config);
   await request(config, '/values:batchUpdate', { method: 'POST', body: JSON.stringify({
     valueInputOption: 'RAW',
-    data: [{ range: `${quoteSheet('meta')}!A1:B7`, values: [
+    data: [{ range: `${quoteSheet('meta')}!A1:B9`, values: [
       ['key', 'value'],
       ['schema_version', DATABASE_SCHEMA_VERSION],
       ['data_present', true],
@@ -276,6 +298,8 @@ export async function exportStateToGoogleSheetsDatabase(
       ['synced_at', new Date().toISOString()],
       ['source', 'megabot'],
       ['sync_state', 'writing'],
+      ['settings_sha256', settingsChecksum],
+      ['task_workflows_sha256', workflowChecksum],
     ] }],
   }) });
   const clearRanges = DATA_SHEETS.map((sheet) => `${quoteSheet(sheet.title)}!A2:Z`);
@@ -285,7 +309,7 @@ export async function exportStateToGoogleSheetsDatabase(
     const values = rows.get(sheet.title) || [];
     if (values.length) data.push({ range: `${quoteSheet(sheet.title)}!A2`, values });
   }
-  data.push({ range: `${quoteSheet('meta')}!A1:B7`, values: [
+  data.push({ range: `${quoteSheet('meta')}!A1:B9`, values: [
     ['key', 'value'],
     ['schema_version', DATABASE_SCHEMA_VERSION],
     ['data_present', true],
@@ -293,15 +317,47 @@ export async function exportStateToGoogleSheetsDatabase(
     ['synced_at', new Date().toISOString()],
     ['source', 'megabot'],
     ['sync_state', 'ready'],
+    ['settings_sha256', settingsChecksum],
+    ['task_workflows_sha256', workflowChecksum],
   ] });
-  // A full snapshot duplicates avatar chunks in the recovery snapshot and domain rows.
-  // Keep reads/metadata at 15s, but allow this bounded large write to finish.
-  await request(config, '/values:batchUpdate', { method: 'POST', signal: AbortSignal.timeout(45_000), body: JSON.stringify({ valueInputOption: 'RAW', data }) });
+  await writeGoogleSheetsDatabaseData(config, data, request);
   await request(config, `/values/${encodeURIComponent(`${quoteSheet('audit_log')}!A:D`)}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`, {
     method: 'POST',
     body: JSON.stringify({ values: [[new Date().toISOString(), revision, action, `tasks=${state.tasks.length};users=${state.users.length};events=${state.events?.length || 0}`]] }),
   });
   return { revision, counts: { users: state.users.length, events: state.events?.length || 0, meetings: state.meetings.length, tasks: state.tasks.length } };
+}
+
+// Keep the ready marker in the final request: an interrupted upload is never a readable snapshot.
+export async function writeGoogleSheetsDatabaseData(
+  config: GoogleSheetsDatabaseConfig,
+  data: { range: string; values: unknown[][] }[],
+  request = googleSheetsApiRequest,
+) {
+  const batches: typeof data[] = [];
+  let batch: typeof data = [];
+  let bytes = 0;
+  for (const entry of data) {
+    const match = /^(.*!A)(\d+)(?::.*)?$/.exec(entry.range);
+    if (!match) throw new Error('Invalid database write range');
+    let part: typeof entry | undefined;
+    for (let index = 0; index < entry.values.length; index++) {
+      const row = entry.values[index];
+      const size = Buffer.byteLength(JSON.stringify(row), 'utf8') + 256;
+      if (batch.length && bytes + size > 1_800_000 && !entry.range.startsWith("'meta'!")) {
+        batches.push(batch); batch = []; bytes = 0; part = undefined;
+      }
+      if (!part) {
+        part = { range: `${match[1]}${Number(match[2]) + index}`, values: [] };
+        batch.push(part);
+      }
+      part.values.push(row); bytes += size;
+    }
+  }
+  if (batch.length) batches.push(batch);
+  for (const data of batches) {
+    await request(config, '/values:batchUpdate', { method: 'POST', signal: AbortSignal.timeout(45_000), body: JSON.stringify({ valueInputOption: 'RAW', data }) });
+  }
 }
 
 export async function clearGoogleSheetsDatabaseAuditLog(config: GoogleSheetsDatabaseConfig) {
@@ -317,21 +373,59 @@ function objects(values: unknown[][] | undefined) {
   return values.slice(1).filter((row) => row.some((value) => value !== '' && value !== undefined)).map((row) => Object.fromEntries(headers.map((header, index) => [header, row[index] ?? ''])));
 }
 
-export async function importStateFromGoogleSheetsDatabase(config: GoogleSheetsDatabaseConfig, dependencies: GoogleSheetsDatabaseExportDependencies = {}) {
-  await (dependencies.initialize || initializeGoogleSheetsDatabase)(config);
-  const ranges = SCHEMA.filter((sheet) => sheet.title !== 'audit_log').map((sheet) => `${quoteSheet(sheet.title)}!A:Z`);
-  const response = await (dependencies.request || googleSheetsApiRequest)(config, `/values:batchGet?majorDimension=ROWS&${ranges.map((range) => `ranges=${encodeURIComponent(range)}`).join('&')}`) as { valueRanges?: { range: string; values?: unknown[][] }[] };
+export async function exportReadyGoogleSheetsSnapshot(config: GoogleSheetsDatabaseConfig,
+  dependencies: GoogleSheetsDatabaseExportDependencies = {}) {
+  const read = () => importStateFromGoogleSheetsDatabase(config, dependencies, true);
+  const first = await read();
+  if (!first.state) throw new StorageFormatError('Google Sheets database snapshot is not ready');
+  const second = await read();
+  const stateJson = JSON.stringify(first.state);
+  if (!second.state || second.revision !== first.revision || JSON.stringify(second.state) !== stateJson)
+    throw new StorageFormatError('Google Sheets ready snapshot changed during export');
+  const snapshot = JSON.stringify(first.state, null, 2);
+  return { snapshot, report: {
+    format: 'megabot-ready-snapshot-v1', passed: true, readySnapshot: true, revision: first.revision,
+    digest: crypto.createHash('sha256').update(stateJson).digest('hex'),
+    fileChecksum: crypto.createHash('sha256').update(snapshot).digest('hex'),
+  } };
+}
+
+export async function importStateFromGoogleSheetsDatabase(config: GoogleSheetsDatabaseConfig,
+  dependencies: GoogleSheetsDatabaseExportDependencies = {}, requireReadySnapshot = false) {
+  // Import is read-only, including before a format error. Writers/check explicitly initialize.
+  const request = dependencies.request || googleSheetsApiRequest;
+  const inventory = await request(config, '?fields=sheets.properties(title)') as { sheets?: { properties: { title: string } }[] };
+  const existing = new Set((inventory.sheets || []).map((sheet) => sheet.properties.title));
+  if (!existing.has('meta')) return { initialized: false, revision: 0, state: null, counts: null };
+  const sheets = SCHEMA.filter((sheet) => sheet.title !== 'audit_log' && existing.has(sheet.title));
+  const ranges = sheets.map((sheet) => `${quoteSheet(sheet.title)}!A:Z`);
+  const response = await request(config, `/values:batchGet?majorDimension=ROWS&${ranges.map((range) => `ranges=${encodeURIComponent(range)}`).join('&')}`) as { valueRanges?: { range: string; values?: unknown[][] }[] };
   const valuesByTitle = new Map<string, unknown[][]>();
-  (response.valueRanges || []).forEach((valueRange, index) => valuesByTitle.set(SCHEMA.filter((sheet) => sheet.title !== 'audit_log')[index].title, valueRange.values || []));
+  (response.valueRanges || []).forEach((valueRange, index) => valuesByTitle.set(sheets[index].title, valueRange.values || []));
   const metaRows = objects(valuesByTitle.get('meta'));
   const meta = Object.fromEntries(metaRows.map((row) => [String(row.key), row.value]));
+  const supportedSchema = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, DATABASE_SCHEMA_VERSION].includes(Number(meta.schema_version));
+  if (meta.schema_version !== undefined && !supportedSchema) throw new StorageFormatError('Unsupported Google Sheets database schema');
   if (!bool(meta.data_present)) return { initialized: false, revision: 0, state: null, counts: null };
+  if (!supportedSchema) throw new StorageFormatError('Unsupported Google Sheets database schema');
   if (String(meta.sync_state || '') !== 'ready') return { initialized: false, revision: Number(meta.revision || 0), state: null, counts: null };
-  if (![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, DATABASE_SCHEMA_VERSION].includes(Number(meta.schema_version))) throw new Error(`Unsupported Google Sheets database schema: ${meta.schema_version}`);
 
-  const snapshotState = decodeGoogleSheetsDatabaseSnapshot(objects(valuesByTitle.get('snapshot')));
+  const snapshotRows = objects(valuesByTitle.get('snapshot'));
+  if (requireReadySnapshot) {
+    const indexes = snapshotRows.map(row => Number(row.chunk_index)).sort((a, b) => a - b);
+    if (!indexes.length || indexes.some((index, position) => index !== position)
+      || snapshotRows.some(row => !/^(0|[1-9][0-9]*)$/.test(String(row.chunk_index)) || typeof row.data !== 'string' || !row.data))
+      throw new StorageFormatError('Incomplete Google Sheets snapshot');
+    const encoded = [...snapshotRows].sort((a, b) => Number(a.chunk_index) - Number(b.chunk_index)).map(row => row.data).join('');
+    if (Buffer.from(encoded, 'base64').toString('base64') !== encoded) throw new StorageFormatError('Malformed Google Sheets snapshot');
+  }
+  const snapshotState = decodeGoogleSheetsDatabaseSnapshot(snapshotRows);
+  if (requireReadySnapshot && (!snapshotState || !Number.isSafeInteger(Number(meta.revision))
+    || Number(meta.revision) < 0 || snapshotState.settings?.databaseRevision !== Number(meta.revision)))
+    throw new StorageFormatError('Google Sheets snapshot revision mismatch');
   if (snapshotState) {
     const state = snapshotState;
+    if (Number(meta.schema_version) >= 14 && meta.task_workflows_sha256 !== taskWorkflowsChecksum(state.tasks || [])) throw new StorageFormatError();
     state.settings ||= {};
     state.settings.databaseRevision = Number(meta.revision || 0);
     return {
@@ -349,8 +443,11 @@ export async function importStateFromGoogleSheetsDatabase(config: GoogleSheetsDa
   });
   const users = objects(valuesByTitle.get('users')).map((row) => ({
     id: String(row.id), telegramId: String(row.telegram_id || '') || undefined, username: String(row.username || ''), realName: String(row.real_name || ''),
-    role: String(row.role || 'organizer') as any, registered: bool(row.registered), birthday: String(row.birthday || '') || undefined,
+    role: String(row.role || '') as any, registered: bool(row.registered), birthday: String(row.birthday || '') || undefined,
     competencies: parseJson<string[]>(row.competencies_json, []), primaryCompetency: String(row.primary_competency || ''), facultyId: String(row.faculty_id || ''),
+    active: Number(meta.schema_version) >= 12 ? bool(row.active) : row.active === undefined || row.active === '' ? undefined : bool(row.active),
+    telegramInviteHash: String(row.telegram_invite_hash || '') || undefined, telegramInviteExpiresAt: String(row.telegram_invite_expires_at || '') || undefined, telegramInviteVersion: Number(row.telegram_invite_version || 0),
+    deactivatedAt: String(row.deactivated_at || '') || undefined, deactivatedBy: String(row.deactivated_by || '') || undefined,
     joinedAt: String(row.joined_at || ''), lastSeenAt: String(row.last_seen_at || ''), avatarSeed: String(row.avatar_seed || row.id), avatarDataUrl: avatarByUser.get(String(row.id)) || undefined,
   }));
   const events = objects(valuesByTitle.get('events')).map((row) => ({
@@ -402,6 +499,20 @@ export async function importStateFromGoogleSheetsDatabase(config: GoogleSheetsDa
       reminders: reminders.filter((item) => item.task_id === row.id).map((item) => ({ id: String(item.id), type: String(item.type) as any, value: Number(item.value), unit: String(item.unit) as any, sentAt: String(item.sent_at || '') || undefined, lastSentAt: String(item.last_sent_at || '') || undefined })),
     } as Task;
   });
+  const workflowChunks = objects(valuesByTitle.get('task_workflows'));
+  if (workflowChunks.length && Number(meta.schema_version) < 14) throw new StorageFormatError();
+  for (const taskId of new Set(workflowChunks.map(row => String(row.task_id)))) {
+    const task = tasks.find(item => item.id === taskId);
+    const rawTask = objects(valuesByTitle.get('tasks')).find(row => String(row.id) === taskId);
+    const chunks = workflowChunks.filter(row => String(row.task_id) === taskId).sort((a, b) => Number(a.chunk_index) - Number(b.chunk_index));
+    if (!task || !rawTask || !Number.isSafeInteger(Number(rawTask.version)) || Number(rawTask.version) < 1
+      || !chunks.every((row, index) => row.chunk_index !== '' && row.chunk_index !== undefined
+      && Number(row.chunk_index) === index && typeof row.data_json === 'string')) throw new StorageFormatError();
+    const serialized = chunks.map(row => row.data_json).join('');
+    if (Buffer.byteLength(serialized, 'utf8') > FACULTY_TASK_STORAGE_LIMITS.bytes) throw new StorageFormatError();
+    try { task.facultyWorkflow = JSON.parse(serialized); } catch { throw new StorageFormatError(); }
+    validateFacultyTaskWorkflow(task);
+  }
   const messages: SimulationState['messages'] = {};
   objects(valuesByTitle.get('bot_messages')).forEach((row) => {
     const owner = String(row.owner_user_id);
@@ -409,13 +520,32 @@ export async function importStateFromGoogleSheetsDatabase(config: GoogleSheetsDa
     messages[owner].push({ id: String(row.id), userId: owner, sender: String(row.sender) as any, text: String(row.text || ''), timestamp: String(row.timestamp || ''), buttons: parseJson<any[]>(row.buttons_json, []) });
   });
   const settingsChunks = objects(valuesByTitle.get('settings'));
-  const settingRows = Object.fromEntries([...new Set(settingsChunks.map(row => String(row.key)))].map(key => [key,
-    parseJson(settingsChunks.filter(row => String(row.key) === key).sort((a, b) => Number(a.chunk_index || 0) - Number(b.chunk_index || 0)).map(row => String(row.value_json || '')).join(''), null),
-  ]));
+  const settingRows: Record<string, unknown> = Object.create(null);
+  for (const key of new Set(settingsChunks.map((row) => String(row.key)))) {
+    const chunks = settingsChunks.filter((row) => String(row.key) === key);
+    const indexed = chunks.some((row) => row.chunk_index !== undefined && row.chunk_index !== '');
+    if (!indexed && chunks.length !== 1) throw new StorageFormatError();
+    chunks.sort((left, right) => Number(left.chunk_index || 0) - Number(right.chunk_index || 0));
+    if (indexed && !chunks.every((row, index) => row.chunk_index !== '' && row.chunk_index !== undefined && Number(row.chunk_index) === index)) throw new StorageFormatError();
+    const serialized = chunks.map((row) => String(row.value_json ?? '')).join('');
+    if (key === 'settings' && Number(meta.schema_version) >= 12) {
+      const digest = crypto.createHash('sha256').update(serialized).digest('hex');
+      if (digest !== meta.settings_sha256) throw new StorageFormatError();
+    }
+    try { settingRows[key] = JSON.parse(serialized); } catch { throw new StorageFormatError(); }
+    const value = settingRows[key];
+    if (key === 'settings' && (!value || typeof value !== 'object' || Array.isArray(value))) throw new StorageFormatError();
+    if (['competencies', 'facultyCompetencies'].includes(key) && (!Array.isArray(value) || !value.every((item) => typeof item === 'string'))) throw new StorageFormatError();
+  }
+  if (Number(meta.schema_version) >= 12 && !Object.hasOwn(settingRows, 'settings')) throw new StorageFormatError();
   const state: SimulationState = {
     users, faculties, facultyCompetencies: (settingRows.facultyCompetencies as string[]) || [], competencies: (settingRows.competencies as string[]) || [],
     availabilities, meetings, events, tasks, messages, settings: { ...((settingRows.settings as SimulationState['settings']) || {}), databaseRevision: Number(meta.revision || 0) },
   };
+  validateFacultyModule(state.settings?.facultyModule);
+  validateFacultyTaskWorkflows(state.tasks);
+  validateFacultyTaskBatchLinks(state);
+  if (Number(meta.schema_version) >= 14 && meta.task_workflows_sha256 !== taskWorkflowsChecksum(tasks)) throw new StorageFormatError();
   return { initialized: true, revision: Number(meta.revision || 0), state, counts: { users: users.length, events: events.length, meetings: meetings.length, tasks: tasks.length } };
 }
 

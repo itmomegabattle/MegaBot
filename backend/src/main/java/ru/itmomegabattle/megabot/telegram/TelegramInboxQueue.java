@@ -69,15 +69,7 @@ public class TelegramInboxQueue {
 		boolean duplicate=false;
 		var callback=json.readTree(current.get().payload()).get("callback_query");
 		if(callback!=null) {
-			var callbackId=callback.path("id");
-			if(!callbackId.isString() || callbackId.asText().isBlank()
-					|| callbackId.asText().getBytes(java.nio.charset.StandardCharsets.UTF_8).length>256
-					|| !java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(callbackId.asText()))throw new InvalidCallbackId();
-			// PostgreSQL arbitrates competing copies, including copies delivered to different chat keys.
-			duplicate=jdbc.sql("""
-					insert into telegram_callback_effects(bot_id,callback_id,first_inbox_id)
-					values (:bot,:callback,:inbox) on conflict(bot_id,callback_id) do nothing
-					""").param("bot",current.get().botId()).param("callback",callbackId.asText()).param("inbox",id).update()==0;
+			duplicate = alreadyAppliedCallback(current.get(), callback);
 			// An insert can wait for another transaction longer than this owner's remaining lease.
 			if(!ownsLease(id,token))throw new IllegalStateException("Inbox lease expired during processing");
 		}
@@ -89,6 +81,18 @@ public class TelegramInboxQueue {
 				""").param("id",id).param("token",token).param("code",duplicate?"duplicate_callback":null).update()!=1)
 			throw new IllegalStateException("Inbox lease expired during processing");
 		return true;
+	}
+
+	boolean alreadyAppliedCallback(Lease lease, tools.jackson.databind.JsonNode callback) {
+		var callbackId=callback.path("id");
+		if(!callbackId.isString() || callbackId.asText().isBlank()
+				|| callbackId.asText().getBytes(java.nio.charset.StandardCharsets.UTF_8).length>256
+				|| !java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(callbackId.asText()))throw new InvalidCallbackId();
+		// PostgreSQL arbitrates competing copies, including copies delivered to different chat keys.
+		return jdbc.sql("""
+				insert into telegram_callback_effects(bot_id,callback_id,first_inbox_id)
+				values (:bot,:callback,:inbox) on conflict(bot_id,callback_id) do nothing
+				""").param("bot",lease.botId()).param("callback",callbackId.asText()).param("inbox",lease.id()).update()==0;
 	}
 
 	/** Safe codes only, never exception messages/payload. Null delay explicitly marks a permanent failure. */

@@ -55,8 +55,9 @@
   --mega-bottom-nav-height: 62px;
   --mega-bottom-nav-offset: 8px;
   --mega-bottom-clearance: calc(var(--mega-safe-bottom) + var(--mega-bottom-nav-height) + var(--mega-bottom-nav-offset));
-  --mega-radius-card: 20px;
-  --mega-radius-control: 14px;
+  --mega-radius-card: 6px;
+  --mega-radius-control: 6px;
+  --mega-radius-button: 6px;
   --mega-motion: 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
@@ -94,6 +95,7 @@ a {
 
 button:focus-visible,
 a:focus-visible,
+summary:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
@@ -160,7 +162,7 @@ textarea:focus-visible {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  border-radius: 14px;
+  border-radius: var(--mega-radius-button);
   padding: 11px 16px;
   font-size: 0.9375rem;
   font-weight: 800;
@@ -246,6 +248,27 @@ textarea:focus-visible {
   color: var(--mega-ink);
 }
 
+.mega-header-admin .mega-header-inner {
+  padding-top: calc(var(--mega-safe-top) + 6px);
+  padding-bottom: 6px;
+}
+
+.mega-header-admin .mega-header-actions {
+  gap: 4px;
+}
+
+.mega-header.mega-header-admin .mega-header-actions button {
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0;
+}
+
+.mega-header-admin .mega-header-actions button svg {
+  width: 16px;
+  height: 16px;
+}
+
 .mega-header .mega-header-actions button:hover,
 .mega-header .mega-header-actions button:active {
   background: rgba(255, 255, 255, 0.94);
@@ -268,7 +291,7 @@ textarea:focus-visible {
 .mega-page-title {
   margin-top: 2px;
   font-family: "Druk Text Wide Cyr", "Arial Black", sans-serif;
-  font-size: clamp(15px, 4.3vw, 21px);
+  font-size: clamp(11px, 3.1vw, 16px);
   font-weight: 500;
   line-height: 1;
   letter-spacing: -0.025em;
@@ -422,6 +445,7 @@ textarea:focus-visible {
 }
 
 .mega-shell button,
+.mega-shell summary,
 .mega-shell input,
 .mega-shell textarea,
 .mega-shell select,
@@ -465,6 +489,7 @@ textarea:focus-visible {
 
 .mega-shell button {
   min-height: var(--mega-control-height);
+  border-radius: var(--mega-radius-button);
   cursor: pointer;
   touch-action: manipulation;
   transition:
@@ -827,8 +852,8 @@ html.dark-theme .mega-shell .mega-bottom-nav {
   }
 
   .mega-page-title {
-    font-size: clamp(12px, 3.65vw, 14px);
-    letter-spacing: -0.045em;
+    font-size: clamp(10px, 2.7vw, 11px);
+    letter-spacing: -0.025em;
   }
 
   .mega-header-inner {
@@ -875,4 +900,249 @@ html.dark-theme .mega-shell .mega-bottom-nav {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+.mega-shell .mega-page-title {
+  overflow-wrap: normal;
+  word-break: normal;
+  hyphens: none;
+}
+
+/* Full-screen workspace: retain the compact mobile layout below this size. */
+.mega-week-number {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--mega-blue);
+  color: white;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.mega-hour-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
+.mega-hour-grid > button { grid-column: span var(--slot-small-span); padding-inline: 2px; white-space: nowrap; font-size: 11px; }
+.mega-meeting-preview { display: none; }
+.mega-meeting-card[data-expanded='false'] h3 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.mega-shell .mega-task-action { min-height: 48px; padding: 12px 20px; border-radius: 24px; font-size: 14px; line-height: 22px; }
+.mega-shell .mega-profile-name { font-family: "Raleway", "Segoe UI", sans-serif; font-weight: 800; line-height: 1.3; letter-spacing: normal; }
+.mega-best-slots { position: relative; }
+.mega-best-slots > summary { list-style: none; }
+.mega-best-slots[open] > summary { padding-right: 104px; }
+.mega-suggestions-find { position: absolute; right: 16px; top: 16px; }
+.mega-best-slots > summary::-webkit-details-marker { display: none; }
+.mega-best-slots[open] > summary { margin-bottom: 12px; }
+.mega-team-calendar th:not(:first-child),
+.mega-team-calendar td:not(:first-child) { white-space: nowrap; }
+@media (min-width: 560px) {
+  .mega-hour-grid > button { grid-column: span var(--slot-wide-span); font-size: 12px; }
+}
+
+@keyframes mega-nav-select {
+  from { scale: 0.85; }
+  to { scale: 1; }
+}
+
+.mega-create-form {
+  width: 100%;
+  max-width: 760px;
+  margin-inline: auto;
+}
+
+.mega-team-tools {
+  max-width: 760px;
+  margin-inline: auto;
+  width: 100%;
+}
+
+@media (min-width: 1024px) and (min-height: 600px) {
+  .mega-shell {
+    padding-left: 112px;
+    padding-top: calc(var(--mega-safe-top) + 8px);
+    --mega-bottom-clearance: 0px;
+  }
+
+  .mega-header-dock {
+    margin-inline: auto;
+    width: calc(100% - 64px);
+    max-width: 1200px;
+    top: calc(var(--mega-safe-top) + 8px);
+  }
+
+  .mega-header-dock::before {
+    content: '';
+    position: absolute;
+    inset: calc(-1 * (var(--mega-safe-top) + 8px)) 0 auto;
+    height: calc(var(--mega-safe-top) + 8px + var(--mega-radius-button));
+    pointer-events: none;
+    background: color-mix(in srgb, var(--mega-canvas) 78%, transparent);
+    backdrop-filter: blur(14px);
+  }
+
+  .mega-header-dock > .mega-header {
+    position: relative;
+  }
+
+  .mega-header .mega-header-inner {
+    max-width: 1568px;
+    margin-inline: auto;
+    padding: 6px 20px;
+  }
+
+  .mega-header .mega-context { font-size: 12px; }
+  .mega-header .mega-page-title { font-size: 16px; }
+  .mega-header .mega-logo { width: 48px; height: 36px; }
+  .mega-header .mega-header-actions { display: flex; gap: 8px; }
+
+  .mega-shell .mega-main {
+    max-width: 1264px;
+    padding: 24px 32px 40px;
+    gap: 24px;
+  }
+
+  .mega-shell .mega-bottom-nav {
+    inset: 50% auto auto max(12px, var(--mega-safe-left));
+    translate: 0 -50%;
+    width: 88px;
+    padding: 8px;
+    max-height: calc(100svh - 2 * max(var(--mega-safe-top), var(--mega-safe-bottom), 16px));
+    --mega-radius-button: 28px;
+    overflow-y: auto;
+  }
+
+  .mega-shell .mega-bottom-nav-inner {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .mega-shell .mega-bottom-nav button {
+    height: 64px;
+    --mega-radius-button: 20px;
+    transition: background-color var(--mega-motion), color var(--mega-motion), transform var(--mega-motion);
+  }
+
+  .mega-shell .mega-bottom-nav button[aria-current='page'] {
+    box-shadow: 0 4px 12px rgb(0 105 224 / 24%);
+  }
+
+  @media (hover: hover) and (prefers-reduced-motion: no-preference) {
+    .mega-shell .mega-bottom-nav button:hover svg { transform: translateY(-3px); }
+    .mega-shell .mega-bottom-nav button svg { transition: transform var(--mega-motion); }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .mega-shell .mega-bottom-nav button[aria-current='page'] svg {
+      animation: mega-nav-select 220ms ease-out;
+    }
+  }
+
+  .mega-shell .mega-bottom-nav button svg { width: 22px; height: 22px; }
+
+  .mega-weeks,
+  .mega-meeting-list,
+  .mega-task-list,
+  .mega-team-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 20px;
+    align-items: start;
+  }
+
+  .mega-weeks > *,
+  .mega-meeting-list > *,
+  .mega-task-list > *,
+  .mega-team-list > * { margin-top: 0 !important; }
+
+  .mega-week {
+    padding: 16px;
+    border: 1px solid var(--mega-line);
+    border-radius: 24px;
+    background: color-mix(in srgb, var(--mega-surface) 36%, transparent);
+  }
+
+  .mega-task-list > :first-child,
+  .mega-meeting-list > :not(.mega-meeting-card),
+  .mega-task-list > button,
+  .mega-team-list > :not(.mega-team-card) { grid-column: 1 / -1; }
+
+  .mega-main > section > form,
+  .mega-main[data-section='profile'] > section {
+    width: 100%;
+    max-width: 760px;
+    align-self: center;
+  }
+
+  .mega-main[data-section='tasks'] > section {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 20px;
+  }
+
+  .mega-main[data-section='tasks'] > section > * { grid-column: 1 / -1; margin-top: 0; }
+  .mega-main[data-section='tasks'] > section > details { grid-column: 1; grid-row: 1; }
+  .mega-main[data-section='tasks'] > section > button { grid-column: 2; grid-row: 1; align-self: start; }
+
+  .mega-shell .mega-admin-tabs { justify-content: flex-start; }
+
+  .mega-meetings-workspace {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+  }
+  .mega-suggestion-weeks { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .mega-team-calendar { display: flex; flex-direction: column; min-width: 0; }
+  .mega-team-calendar > .mega-calendar-table { flex: 1; }
+  .mega-team-calendar table { height: 100%; }
+  .mega-team-workspace,
+  .mega-faculty-workspace { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-items: start; }
+  .mega-team-workspace > *, .mega-faculty-workspace > * { margin-top: 0; }
+  .mega-team-workspace > .mega-team-tools,
+  .mega-team-workspace > .mega-team-broadcast,
+  .mega-team-workspace > .mega-team-list,
+  .mega-team-workspace > form,
+  .mega-team-workspace > [role='alert'] { grid-column: 1 / -1; }
+  .mega-main > section > form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .mega-main > section > form > * { grid-column: 1 / -1; margin-top: 0; }
+  .mega-main > section > form > [role='group']:has(> input:not([type='checkbox']), > select) { grid-column: auto; }
+  .mega-meetings-workspace > .mega-meeting-list,
+  .mega-meetings-workspace > form,
+  .mega-meetings-workspace > [role='alert'] { grid-column: 1 / -1; }
+  .mega-meeting-card[data-expanded='false'] { height: 304px; display: flex; flex-direction: column; }
+  .mega-meeting-card[data-expanded='false'] > :first-child { height: 102px; flex-shrink: 0; overflow: hidden; }
+  .mega-meeting-card[data-expanded='false'] time { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .mega-meeting-card[data-expanded='false'] .mega-meeting-badges { max-height: 28px; overflow: hidden; }
+  .mega-meeting-preview { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: 12px; line-height: 18px; color: var(--mega-subtle); margin-top: 8px; }
+  .mega-meeting-card[data-expanded='false'] .mega-meeting-preview { height: 36px; flex-shrink: 0; }
+  .mega-meeting-card[data-expanded='false'] > button { margin-top: auto; }
+}
+
+/* One deliberate geometry across the Mini App: controls, surfaces, and chrome
+   share the same near-square corner instead of mixing cards and pills. */
+:is(.mega-shell, .mega-gate) :is(
+  button,
+  input,
+  select,
+  textarea,
+  summary,
+  [role='tab'],
+  [role='radio'],
+  [role='group'],
+  [role='status'],
+  [role='alert'],
+  [class*='rounded-'],
+  .mega-header,
+  .mega-bottom-nav,
+  .mega-week,
+  .mega-week-number,
+  .mega-team-calendar,
+  .mega-calendar-table,
+  .mega-best-slots,
+  .mega-meeting-card,
+  .mega-task-card,
+  .mega-team-card,
+  .mega-faculty-card,
+  .mega-gate-card
+):not(.mega-loading-spinner) {
+  border-radius: var(--mega-radius-button) !important;
 }

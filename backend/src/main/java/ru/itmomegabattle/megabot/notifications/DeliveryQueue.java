@@ -20,6 +20,9 @@ public class DeliveryQueue {
 	private final AvailabilitySubmissionService availability;
 	private final ru.itmomegabattle.megabot.tasks.TaskDeliveryGate taskGate;
 	private final BroadcastGroupTargets groups;
+	@org.springframework.beans.factory.annotation.Value("${megabot.telegram.bot-username:}")
+	private String telegramBotUsername = "";
+
 	private final ru.itmomegabattle.megabot.meetings.TelegramMeetingRsvp meetingRsvp;
 	public DeliveryQueue(JdbcClient jdbc,AvailabilitySubmissionService availability,ru.itmomegabattle.megabot.tasks.TaskDeliveryGate taskGate,BroadcastGroupTargets groups,ru.itmomegabattle.megabot.meetings.TelegramMeetingRsvp meetingRsvp) { this.jdbc=jdbc;this.availability=availability;this.taskGate=taskGate;this.groups=groups;this.meetingRsvp=meetingRsvp; }
 
@@ -180,7 +183,7 @@ public class DeliveryQueue {
 	@Transactional
 	public boolean finish(String id,String token,Result result) {
 		taskGate.lockForResult(id);
-		boolean withoutMessageId=result!=null && "sent".equals(result.status()) && jdbc.sql("select (category='telegram_command_reply' and payload->>'command'='callback_ack' and payload->>'operation'='ack') or category='telegram_panel_delete' from notification_deliveries where id=:id")
+		boolean withoutMessageId=result!=null && "sent".equals(result.status()) && jdbc.sql("select (category='telegram_command_reply' and payload->>'command' in ('callback_ack','group_checkin_ack') and payload->>'operation'='ack') or category='telegram_panel_delete' from notification_deliveries where id=:id")
 				.param("id",id).query(Boolean.class).optional().orElse(false);
 		if(result==null || ("sent".equals(result.status()) && (withoutMessageId?result.messageId()!=null:result.messageId()==null || result.messageId()<1))
 				|| result.status()==null || !List.of("sent","retry","failed","unknown").contains(result.status())
@@ -325,6 +328,79 @@ public class DeliveryQueue {
 		return jdbc.sql("""
 				select d.category<>'telegram_command_reply' or exists(
 				 select 1 from outbox_events o join telegram_inbox i on i.id=o.aggregate_id
+				 join users u on u.id=d.payload->>'actorId'
+				 where o.id=d.command_reply_outbox_id and o.aggregate_type='telegram_inbox' and o.event_type='telegram_group_reply'
+				 and o.status='completed' and i.status='completed' and (cast(:bot as text) is null or i.bot_id=:bot)
+				 and d.operation_id=o.id and d.payload=o.payload and not d.disable_notification and d.recipient_id is null
+				 and d.chat_id<0 and i.chat_key=i.bot_id||':chat:'||d.chat_id::text
+				 and (d.payload->>'command' in ('group_help','group_meeting','group_deadlines','group_slots','group_birthdays','group_bindteamchat','group_bindimportant','group_checkin','group_cancel','group_checkin_title','group_all','group_notice_prompt','group_notice_text') or d.payload->>'command' ~ '^group_all_[a-z0-9_]{1,27}$')
+				 and jsonb_typeof(d.payload->'text')='string'
+				 and not jsonb_exists(d.payload,'operation')
+				 and (jsonb_exists(d.payload,'replyMarkup') = (d.payload->>'command'='group_checkin_title'))
+				 and d.payload->>'botId'=i.bot_id and d.payload->>'chatId'=d.chat_id::text
+				 and i.payload->'message'->'chat'->>'type' in ('group','supergroup')
+				 and i.payload->'message'->'chat'->>'id'=d.chat_id::text
+				 and ((d.payload->>'command'='group_checkin_title' and exists(
+				   select 1 from telegram_group_checkins c where c.id=i.id and c.bot_id=i.bot_id
+				   and c.actor_id=u.id and c.chat_id=d.chat_id and c.message_thread_id is not distinct from d.message_thread_id))
+				   or (d.payload->>'command' in ('group_notice_prompt','group_notice_text') and exists(
+				   select 1 from telegram_group_notice_prompts p
+				   join competencies c on c.id=p.competency_id and c.scope='core' and c.active
+				   where p.bot_id=i.bot_id and p.actor_id=u.id and p.chat_id=d.chat_id
+				   and p.thread_key=coalesce(d.message_thread_id,0)
+				   and ((d.payload->>'command'='group_notice_prompt' and p.source_update_id=i.id
+				   and p.consumed_update_id is null and p.expires_at>clock_timestamp())
+				   or (d.payload->>'command'='group_notice_text' and p.consumed_update_id=i.id))))
+				   or (case when d.payload->>'command' ~ '^group_all(_[a-z0-9_]{1,27})?$'
+				     then substring(lower(btrim(i.payload->'message'->>'text')) from '^[^[:space:]]+')
+				     else lower(btrim(i.payload->'message'->>'text')) end) in (
+				   '/'||substring(d.payload->>'command' from 7),
+				   case when :username<>'' then '/'||substring(d.payload->>'command' from 7)||'@'||lower(:username) end))
+				 and i.payload->'message'->'from'->'is_bot'='false'::jsonb
+				 and i.payload->'message'->'from'->>'id'=u.telegram_id::text
+				 and not jsonb_exists_any(i.payload->'message',array['sender_chat','forward_origin','via_bot','business_connection_id'])
+				 and d.payload->>'threadId' is not distinct from d.message_thread_id::text
+				 and i.payload->'message'->>'message_thread_id' is not distinct from d.message_thread_id::text
+				 and u.active and u.registered and u.role in ('admin','organizer')
+				 and (d.payload->>'command' not in ('group_bindteamchat','group_bindimportant') or u.role='admin')
+				 and exists(select 1 from chat_bindings b where b.bot_id=i.bot_id and b.chat_id=d.chat_id
+				 and case d.payload->>'command'
+				   when 'group_bindteamchat' then b.type='team'
+				   when 'group_bindimportant' then b.type='important' and b.important_thread_id=d.message_thread_id
+				   else b.type='team' or (b.type='important' and b.important_thread_id=d.message_thread_id)
+				 end)
+				 and d.intended_at=o.available_at and d.expires_at=o.available_at+interval '15 minutes'
+				 and d.expires_at>clock_timestamp() and d.intended_at<=clock_timestamp()
+				) or exists(
+				 select 1 from outbox_events o join telegram_inbox i on i.id=o.aggregate_id
+				 join telegram_group_checkins c on c.id=d.payload->>'checkinId'
+				 join telegram_group_checkin_attendees a on a.checkin_id=c.id and a.user_id=d.payload->>'actorId'
+				 join users u on u.id=a.user_id
+				 join outbox_events panel on panel.aggregate_id=c.id and panel.event_type='telegram_group_reply'
+				 join notification_deliveries sent on sent.command_reply_outbox_id=panel.id
+				 where o.id=d.command_reply_outbox_id and o.event_type='telegram_group_reply' and o.aggregate_type='telegram_inbox'
+				 and d.operation_id=o.id and d.payload=o.payload and o.status='completed' and i.status='completed'
+				 and ((d.payload->>'command'='group_checkin_ack' and d.payload->>'operation'='ack'
+				   and d.payload->>'text'='Отметил' and not jsonb_exists(d.payload,'replyMarkup'))
+				   or (d.payload->>'command'='group_checkin_edit' and d.payload->>'operation'='edit'
+				   and d.payload->>'targetMessageId'=sent.telegram_message_id::text
+				   and d.payload->'replyMarkup'->'inline_keyboard'->0->0->>'callback_data'=i.payload->'callback_query'->>'data'
+				   and d.payload->>'attendanceCount'=(select count(*)::text from telegram_group_checkin_attendees where checkin_id=c.id)))
+				 and (cast(:bot as text) is null or i.bot_id=:bot) and d.payload->>'botId'=i.bot_id and c.bot_id=i.bot_id
+				 and d.chat_id=c.chat_id and d.chat_id<0 and d.message_thread_id is not distinct from c.message_thread_id
+				 and d.recipient_id is null and not d.disable_notification
+				 and sent.chat_id=c.chat_id and sent.message_thread_id is not distinct from c.message_thread_id and sent.status='sent'
+				 and i.payload->'callback_query'->>'id'=d.payload->>'sourceCallbackId'
+				 and i.payload->'callback_query'->'message'->>'message_id'=sent.telegram_message_id::text
+				 and i.payload->'callback_query'->>'data'=sent.payload->'replyMarkup'->'inline_keyboard'->0->0->>'callback_data'
+				 and i.payload->'callback_query'->'from'->>'id'=u.telegram_id::text
+				 and u.active and u.registered and u.role in ('admin','organizer')
+				 and exists(select 1 from chat_bindings b where b.bot_id=i.bot_id and b.chat_id=d.chat_id
+				 and (b.type='team' or (b.type='important' and b.important_thread_id=d.message_thread_id)))
+				 and d.intended_at=o.available_at and d.expires_at=o.available_at+interval '30 seconds'
+				 and d.expires_at>clock_timestamp() and d.intended_at<=clock_timestamp()
+				) or exists(
+				 select 1 from outbox_events o join telegram_inbox i on i.id=o.aggregate_id
 				 where o.id=d.command_reply_outbox_id and o.aggregate_type='telegram_inbox' and o.event_type='telegram_command_reply'
 				 and o.status='completed' and i.status='completed' and (cast(:bot as text) is null or i.bot_id=:bot)
 				 and d.operation_id=o.id and d.payload=o.payload and not d.disable_notification
@@ -363,7 +439,7 @@ public class DeliveryQueue {
 				"""+ru.itmomegabattle.megabot.availability.TelegramSlotDraftService.CURRENT_PANEL_SQL+" and "+ru.itmomegabattle.megabot.meetings.TelegramMeetingDraftService.CURRENT_PANEL_SQL+" and "+ru.itmomegabattle.megabot.tasks.TelegramTaskText.CURRENT_VIEW_SQL+"""
 				from notification_deliveries d where d.id=:id and d.lease_token=:token
 				and d.status in ('claimed','sending') and d.leased_until>clock_timestamp() and not d.cancel_requested
-				""").param("id",id).param("token",token).param("bot",bot).query((r,i)->r.getBoolean(1)).optional().orElse(false);
+				""").param("id",id).param("token",token).param("bot",bot).param("username",telegramBotUsername).query((r,i)->r.getBoolean(1)).optional().orElse(false);
 	}
 	/** Final command eligibility check, before HTTP only; never cancels an already attempted provider request. */
 	@Transactional

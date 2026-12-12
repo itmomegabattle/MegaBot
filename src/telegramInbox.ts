@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
+import { protectTelegramInviteUpdate } from './telegramIdentity.js';
 import type { SimulationState, TelegramInboxEntry } from './types.js';
 
 export function telegramUpdateChatKey(update: Record<string, any>) {
   return String(
     update.callback_query?.message?.chat?.id
+    || update.widget_query?.chat?.id
     || update.callback_query?.from?.id
     || update.message?.chat?.id
     || update.chat_member?.chat?.id
@@ -12,7 +14,7 @@ export function telegramUpdateChatKey(update: Record<string, any>) {
   );
 }
 
-export function recordTelegramUpdates(state: SimulationState, updates: unknown[], now = new Date()) {
+export function recordTelegramUpdates(state: Pick<SimulationState, 'settings'>, updates: unknown[], now = new Date()) {
   state.settings ||= {};
   const inbox = state.settings.telegramInbox ||= [];
   const inserted: TelegramInboxEntry[] = [];
@@ -31,7 +33,7 @@ export function recordTelegramUpdates(state: SimulationState, updates: unknown[]
     const entry: TelegramInboxEntry = {
       updateId,
       chatKey: telegramUpdateChatKey(update),
-      payload: structuredClone(update),
+      payload: protectTelegramInviteUpdate(update),
       status: 'received',
       receivedAt: timestamp,
       availableAt: timestamp,

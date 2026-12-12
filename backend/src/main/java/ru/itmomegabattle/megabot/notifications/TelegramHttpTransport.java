@@ -53,6 +53,7 @@ public final class TelegramHttpTransport implements TelegramTransport {
 		if(allowedPrivateChats!=null && (!allowedPrivateChats.contains(message.chatId()) || message.threadId()!=null))
 			return Outcome.failed("test_recipient_not_allowed");
 		var body=new LinkedHashMap<String,Object>();body.put("chat_id",message.chatId());body.put("text",message.text());body.put("disable_notification",message.silent());
+		if(message.html())body.put("parse_mode","HTML");
 		if(message.threadId()!=null)body.put("message_thread_id",message.threadId());
 		if(message.keyboard()!=null)body.put("reply_markup",message.keyboard().markup());
 		if(message.inlineKeyboard()!=null)body.put("reply_markup",message.inlineKeyboard().markup());

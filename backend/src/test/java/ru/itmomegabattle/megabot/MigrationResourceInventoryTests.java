@@ -51,7 +51,12 @@ class MigrationResourceInventoryTests {
 			"V039__telegram_meeting_draft_creation.sql",
             "V040__telegram_meeting_panels.sql",
             "V041__legacy_snapshot_staging.sql",
-            "V042__telegram_task_drafts.sql"
+            "V042__telegram_task_drafts.sql",
+            "V043__legacy_snapshot_seal.sql",
+            "V044__legacy_runtime_archive.sql",
+            "V045__legacy_faculty_task_workflow.sql",
+            "V046__telegram_group_checkins.sql",
+            "V047__telegram_group_notice_prompts.sql"
 	};
 
 	@Test

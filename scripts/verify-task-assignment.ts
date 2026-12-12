@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { releaseTaskAssignee } from '../src/taskAssignment.js';
+import { releaseTaskAssignee, TaskCommandError } from '../src/taskAssignment.js';
 import type { Task } from '../src/types.js';
 
 const sharedTask: Task = {
@@ -11,6 +11,12 @@ const sharedTask: Task = {
 };
 
 const first = releaseTaskAssignee(sharedTask, 'a');
+for (const marker of [{ schema: 1, phase: 'new', history: [] }, { schema: 2 }, null]) {
+  const reviewed = { ...structuredClone(sharedTask), facultyWorkflow: marker } as Task;
+  const before = structuredClone(reviewed);
+  assert.throws(() => releaseTaskAssignee(reviewed, 'b'), (error: unknown) => error instanceof TaskCommandError && error.code === 'review_required');
+  assert.deepEqual(reviewed, before);
+}
 assert.deepEqual(first, { changed: true, becameOpen: false, remainingAssigneeIds: ['b'] });
 assert.deepEqual(sharedTask.assignedTo, ['b']);
 assert.equal(sharedTask.status, 'in_progress');

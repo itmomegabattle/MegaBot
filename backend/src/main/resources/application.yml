@@ -1,6 +1,18 @@
 spring:
   application:
     name: megabot
+  kafka:
+    consumer:
+      enable-auto-commit: false
+      auto-offset-reset: earliest
+    listener:
+      ack-mode: record
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        max.block.ms: 3000
   lifecycle:
     timeout-per-shutdown-phase: 10s
   jpa:
@@ -33,7 +45,11 @@ megabot:
   telegram:
     incoming-mode: ${MEGABOT_TELEGRAM_INCOMING_MODE:disabled}
     bot-id: ${MEGABOT_TELEGRAM_BOT_ID:}
+    bot-username: ${MEGABOT_TELEGRAM_BOT_USERNAME:}
     webhook-secret: ${MEGABOT_TELEGRAM_WEBHOOK_SECRET:}
+    webhook-replica-url: ${MEGABOT_TELEGRAM_WEBHOOK_REPLICA_URL:}
+    webhook-replica-username: ${MEGABOT_TELEGRAM_WEBHOOK_REPLICA_USERNAME:}
+    webhook-replica-password: ${MEGABOT_TELEGRAM_WEBHOOK_REPLICA_PASSWORD:}
   birthdays:
     hour: ${BIRTHDAY_REMINDER_HOUR:12}
     payment-phone: ${BIRTHDAY_PAYMENT_PHONE:89105408050}

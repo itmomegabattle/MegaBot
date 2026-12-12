@@ -55,7 +55,7 @@ public class TelegramSlotCallbackHandler {
         if(data.asText().getBytes(java.nio.charset.StandardCharsets.UTF_8).length>64)throw new InvalidCallback();
         var token=token(data.asText());if(token==null)throw new InvalidCallback();
         if(!supportedAction(token.action()))throw new TelegramPrivateCommandHandler.UnsupportedCommand();
-        requirePrivateSource(lease,callback);
+        requirePrivateSource(lease.botId(),lease.chatKey(),callback);
         var message=callback.path("message");var chat=message.path("chat");
         var chatId=chat.path("id").longValue();var messageId=message.path("message_id").longValue();
         var panel=slots.beginEditing(lease.botId(),chatId,messageId,token.id(),token.revision(),data.asText());
@@ -70,15 +70,15 @@ public class TelegramSlotCallbackHandler {
                 .put("profileVersion",user.version()).put("slotDraftId",panel.draftId()).put("slotRevision",panel.revision()).put("slotSettingsVersion",panel.settingsVersion());
         edit.set("replyMarkup",json.valueToTree(panel.markup()));write(lease,edit,"edit");
     }
-    static void requirePrivateSource(TelegramInboxQueue.Lease lease,JsonNode callback) {
+    static void requirePrivateSource(String botId,String chatKey,JsonNode callback) {
         var message=callback.path("message");var from=callback.path("from");var chat=message.path("chat");var bot=message.path("from");
         if(!positive(from.path("id")) || !positive(chat.path("id")) || from.path("id").longValue()!=chat.path("id").longValue()
                 || !chat.path("type").asText().equals("private") || !positive(message.path("message_id")) || !positive(message.path("date"))
                 || !from.path("is_bot").isBoolean() || from.path("is_bot").booleanValue()
-                || !positive(bot.path("id")) || !bot.path("id").asText().equals(lease.botId()) || !bot.path("is_bot").isBoolean() || !bot.path("is_bot").booleanValue()
+                || !positive(bot.path("id")) || !bot.path("id").asText().equals(botId) || !bot.path("is_bot").isBoolean() || !bot.path("is_bot").booleanValue()
                 || !callback.path("chat_instance").isString() || callback.path("chat_instance").asText().isBlank() || callback.path("chat_instance").asText().length()>256
                 || callback.has("inline_message_id") || callback.has("game_short_name")
-                || !lease.chatKey().equals(lease.botId()+":chat:"+chat.path("id").longValue()))throw new InvalidCallback();
+                || !chatKey.equals(botId+":chat:"+chat.path("id").longValue()))throw new InvalidCallback();
         for(var field:java.util.List.of("sender_chat","forward_origin","via_bot","business_connection_id","message_thread_id","is_ephemeral","receiver_user","ephemeral_message_id","guest_bot_caller_user","guest_bot_caller_chat"))
             if(message.has(field))throw new InvalidCallback();
     }
@@ -89,6 +89,11 @@ public class TelegramSlotCallbackHandler {
     private void write(TelegramInboxQueue.Lease lease,JsonNode payload,String operation) {
         var now=jdbc.sql("select clock_timestamp()").query((r,i)->r.getTimestamp(1).toInstant()).single();
         outbox.write("telegram_inbox",lease.id(),"telegram_command_reply","telegram:callback:"+operation+":"+lease.botId()+":"+lease.updateId(),json.writeValueAsString(payload),now);
+    }
+    boolean callbackAllowed(String bot, long chat, long message, String data) {
+        var parsed = token(data);
+        return parsed != null && supportedAction(parsed.action())
+                && slots.callbackAllowed(bot, chat, message, parsed.id(), parsed.revision(), data);
     }
     static boolean supported(JsonNode update) {var data=update.path("callback_query").path("data");var t=data.isString()?token(data.asText()):null;return t!=null && supportedAction(t.action());}
     private static boolean supportedAction(String action) {return action.matches("e|b|c|a|u|o|s|v|h([0-9]|1[0-9]|2[0-3])|[wd][0-9]{8}");}

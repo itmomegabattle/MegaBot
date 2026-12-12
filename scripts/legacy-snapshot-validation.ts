@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import { parseProjectLocalDate, projectDateTimeInstant, projectDateDeadlineInstant, projectClock, PROJECT_TIME_ZONE, PROJECT_UTC_OFFSET_MINUTES } from '../src/projectTime.js';
 import { birthdayParts } from '../src/birthdayGift.js';
 import { normalizeMeetingKind, meetingDurationError } from '../src/meetingKind.js';
+import { validateFacultyTaskWorkflow } from '../src/facultyTaskWorkflow.js';
+import type { Task } from '../src/types.js';
 
 const object = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const digest = (value: string) => crypto.createHash('sha256').update(value).digest('hex');
@@ -290,6 +292,11 @@ export function inspectLegacySnapshot(raw: string, expectedChecksum: string, exp
       || task.competencies.some(name => typeof name !== 'string' || !name.trim())
       || new Set(task.competencies).size !== task.competencies.length)) reject('invalid_legacy_task_competencies');
     fullDate(task.deadline);
+    try {
+      validateFacultyTaskWorkflow(task as unknown as Task);
+    } catch {
+      reject('invalid_legacy_faculty_workflow');
+    }
     for (const field of ['createdAt', 'completedAt', 'cancelledAt']) timestamp(task[field]);
     optionalRef(task.eventId, eventIds);
     optionalRef(task.facultyId, facultyIds);

@@ -29,7 +29,7 @@
 
 Пакет `3216e127482e-rc-6e0918f74395`:
 
-- [Архив](../output/releases/megabot-3216e127482e-rc-6e0918f74395.tar.gz), SHA256 `b58e74c7d95a5f93fe1a1e3dfe8fe3ca2612b4023de73d816065907a79a40866`;19 записей, состав/все payload checksums/обязательные файлы проверены. Лог `output/node-release-isolation-archive.log`.
+- Локальный архив `output/releases/megabot-3216e127482e-rc-6e0918f74395.tar.gz`, SHA256 `b58e74c7d95a5f93fe1a1e3dfe8fe3ca2612b4023de73d816065907a79a40866`;19 записей, состав/все payload checksums/обязательные файлы проверены. Лог `output/node-release-isolation-archive.log`.
 - `lint` и полный Node `verify:core`: exit0, `output/node-release-isolation-lint-final.log`, `output/node-release-isolation-core.log`. Включены реальные локальные HTTP проверки четырёх ролей, explicit false capability даже при true в synthetic database, JSON404 deferred API, auth/security/конкурентные mutation/recovery.
 - Calendar, primary Sheets, database Sheets, broadcast client, avatar mocks: exit0, `output/node-release-isolation-mocks.log`. Реальные Google/Telegram операции не выполнялись.
 - Playwright browser smoke: exit0,24 duration +210 responsive-layout +12 hotfix checks, `output/node-release-isolation-ui.log`, подробности `output/playwright/*-ci.log`. Synthetic APIs, локальный preview.

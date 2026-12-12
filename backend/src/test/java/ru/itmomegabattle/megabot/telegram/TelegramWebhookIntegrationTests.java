@@ -20,7 +20,7 @@ import ru.itmomegabattle.megabot.TestcontainersConfiguration;
 class TelegramWebhookIntegrationTests {
 	static final String PATH="/api/v1/telegram/webhook",SECRET="fixture_secret_01234567890123456789";
 	@Autowired MockMvc mvc;@Autowired JdbcTemplate jdbc;
-	@BeforeEach void clear() { jdbc.execute("truncate telegram_inbox"); }
+	@BeforeEach void clear() { jdbc.execute("truncate telegram_inbox cascade"); }
 	long count() { return jdbc.queryForObject("select count(*) from telegram_inbox",Long.class); }
 	@Test void noSessionAckFollowsCommittedReceiptAndDuplicateDoesNotOverwrite() throws Exception {
 		for(int i=0;i<2;i++) mvc.perform(post(PATH).contentType("application/json").header(TelegramWebhookController.SECRET_HEADER,SECRET)

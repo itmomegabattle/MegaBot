@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   clearGoogleSheetsDatabaseAuditLog,
   exportStateToGoogleSheetsDatabase,
+  exportReadyGoogleSheetsSnapshot,
   googleSheetsDatabaseConfigFromEnv,
   importStateFromGoogleSheetsDatabase,
   initializeGoogleSheetsDatabase,
@@ -20,10 +21,10 @@ const backupDirectory = path.resolve(process.env.DB_BACKUP_DIR || 'backups');
 const stamp = () => new Date().toISOString().replace(/[:.]/g, '-');
 const digest = (state: SimulationState) => crypto.createHash('sha256').update(JSON.stringify(state)).digest('hex');
 
-function writeBackup(state: SimulationState, label: string) {
+function writeBackup(snapshot: string, label: string) {
   fs.mkdirSync(backupDirectory, { recursive: true });
   const backupFile = path.join(backupDirectory, `${label}-${stamp()}.json`);
-  fs.writeFileSync(backupFile, JSON.stringify(state, null, 2), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+  fs.writeFileSync(backupFile, snapshot, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
   return backupFile;
 }
 
@@ -75,8 +76,14 @@ async function main() {
   }
 
   if (command === 'backup') {
+    if (process.argv.includes('--require-ready-snapshot')) {
+      const { snapshot, report } = await exportReadyGoogleSheetsSnapshot(config);
+      const backupFile = writeBackup(snapshot, 'google-sheets-database');
+      console.log(JSON.stringify({ ...report, backupFile }, null, 2));
+      return;
+    }
     const imported = await readRemoteState();
-    const backupFile = writeBackup(imported.state!, 'google-sheets-database');
+    const backupFile = writeBackup(JSON.stringify(imported.state!, null, 2), 'google-sheets-database');
     console.log(JSON.stringify({ passed: true, backupFile, revision: imported.revision, digest: digest(imported.state!) }, null, 2));
     return;
   }
@@ -102,8 +109,8 @@ async function main() {
     if (!process.argv.includes('--confirm')) throw new Error('Destructive reset refused. Stop the bot and repeat with --confirm.');
     await assertBotStopped();
     const imported = await readRemoteState();
-    const backupFile = writeBackup(imported.state!, 'before-production-reset');
     const cleanState = resetOperationalData(imported.state!);
+    const backupFile = writeBackup(JSON.stringify(imported.state!, null, 2), 'before-production-reset');
     await clearGoogleSheetsDatabaseAuditLog(config);
     await exportStateToGoogleSheetsDatabase(config, cleanState, 'production_reset');
     const verified = await readRemoteState();

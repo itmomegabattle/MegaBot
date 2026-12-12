@@ -1,5 +1,6 @@
-import { ChannelTimersPanel } from './ChannelTimersPanel.js';
+import { balancedSlotSpans } from '../slotLayout';
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { ChannelTimersPanel } from './ChannelTimersPanel.js';
 import {
   CalendarDots,
   UsersThree,
@@ -36,7 +37,13 @@ import { readFormDraft, readLatestFormDraft, removeFormDraft, writeFormDraft } f
 import { drawAvatarCrop } from '../avatarCrop';
 import { projectDateDeadlineInstant } from '../projectTime';
 import { idempotentPost } from '../idempotentRequest';
+import { backendJson, resolveJavaMeetingMutation, usesJavaBackend } from '../api/backend';
 import { broadcastJson, broadcastRequestKey, broadcastScheduledAt, broadcastTimeLabel } from '../broadcastClient';
+import TelegramInvite from './TelegramInvite';
+import FacultyRegistrationQueue from './FacultyRegistrationQueue';
+import FacultyAccessQueue from './FacultyAccessQueue';
+import FacultyTaskControl from './FacultyTaskControl';
+import FacultyTaskBatchForm from './FacultyTaskBatchForm';
 import BroadcastHistory from './BroadcastHistory';
 import BroadcastGroupPicker, { BroadcastGroupOption } from './BroadcastGroupPicker';
 import {
@@ -58,6 +65,7 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
 */
 
 interface MiniAppProps {
+  isSessionCurrent?: () => boolean;
   state: SimulationState;
   currentUser: User;
   activeTab: string;
@@ -122,6 +130,7 @@ const taskAssigneeIds = (task: Task) => {
 };
 const taskCompetencyNames = (task: Task) => task.competencies?.length ? task.competencies : task.competency ? [task.competency] : [];
 const meetingDraftFingerprint = (meeting?: Meeting) => meeting ? JSON.stringify({
+  version: usesJavaBackend ? meeting.version : undefined,
   title: meeting.title,
   kind: normalizeMeetingKind(meeting.kind),
   eventId: meeting.eventId || '',
@@ -343,6 +352,7 @@ const hasSubmittedAvailabilityWeek = (
 };
 
 export default function MiniApp({
+  isSessionCurrent,
   state,
   currentUser,
   activeTab,
@@ -354,8 +364,20 @@ export default function MiniApp({
   onCompleteTask,
   onReleaseTask,
   onRefreshState,
-  onRenameAvailabilityWeek,
 }: MiniAppProps) {
+  const sessionOwner = `${currentUser.id}:${currentUser.role}`;
+  const sessionOwnerRef = useRef({ key: sessionOwner, generation: 0, mounted: true });
+  if (sessionOwnerRef.current.key !== sessionOwner) {
+    sessionOwnerRef.current.key = sessionOwner;
+    sessionOwnerRef.current.generation++;
+  }
+  const sessionGeneration = sessionOwnerRef.current.generation;
+  const isCurrentSession = () => sessionOwnerRef.current.mounted
+    && sessionOwnerRef.current.generation === sessionGeneration && (isSessionCurrent?.() ?? true);
+  useEffect(() => {
+    sessionOwnerRef.current.mounted = true;
+    return () => { sessionOwnerRef.current.mounted = false; };
+  }, []);
   const [slotWeekStart, setSlotWeekStart] = useState(currentWeekStart);
   const dateForSlotDay = (day: number) => dateForWeekDay(day, slotWeekStart);
   const [slots, setSlots] = useState<Record<number, number[]>>({});
@@ -372,10 +394,6 @@ export default function MiniApp({
   const [suggestionDays, setSuggestionDays] = useState<number[]>(() => normalizeAvailabilityConfig(state.settings).activeDays);
   const [suggestionDuration, setSuggestionDuration] = useState('1');
   const [suggestionWeekIndex, setSuggestionWeekIndex] = useState(0);
-  const [expandedWeekInfoIndex, setExpandedWeekInfoIndex] = useState<number | null>(null);
-  const [weekNameDraft, setWeekNameDraft] = useState('');
-  const [weekDescriptionDraft, setWeekDescriptionDraft] = useState('');
-  const [savingWeekInfoIndex, setSavingWeekInfoIndex] = useState<number | null>(null);
   const [suggestionError, setSuggestionError] = useState('');
   const [savingWeekIndex, setSavingWeekIndex] = useState<number | null>(null);
   const [dirtyWeekBaselines, setDirtyWeekBaselines] = useState<Record<string, number>>({});
@@ -440,8 +458,6 @@ export default function MiniApp({
   const [taskListView, setTaskListView] = useState<'mine' | 'open' | 'assigned' | 'completed'>('mine');
   const [showTaskLog, setShowTaskLog] = useState(false);
   const [showFullCalendar, setShowFullCalendar] = useState(false);
-  const [expandedAvailabilityDay, setExpandedAvailabilityDay] = useState<number | null>(null);
-  const [expandedAvailabilityGroup, setExpandedAvailabilityGroup] = useState<'available' | 'missing' | 'unavailable' | null>(null);
   const [showAllMeetingParticipants, setShowAllMeetingParticipants] = useState(false);
   const [showAllMeetings, setShowAllMeetings] = useState(false);
   const [showMeetingHistory, setShowMeetingHistory] = useState(false);
@@ -476,6 +492,17 @@ export default function MiniApp({
   const [showAddUserForm, setShowAddUserForm] = useState(false);
   const [showAllTeamUsers, setShowAllTeamUsers] = useState(false);
   const [teamSearch, setTeamSearch] = useState('');
+  const [desktopLayout, setDesktopLayout] = useState(() => window.matchMedia('(min-width: 1024px) and (min-height: 600px)').matches);
+  useEffect(() => {
+    const media = window.matchMedia('(min-width: 1024px) and (min-height: 600px)');
+    const update = () => setDesktopLayout(media.matches);
+    media.addEventListener('change', update);
+    update();
+    return () => media.removeEventListener('change', update);
+  }, []);
+  const teamPreviewCount = desktopLayout ? 4 : 3;
+
+  const [restoringUserId, setRestoringUserId] = useState('');
   const [expandedUserId, setExpandedUserId] = useState<string | null>(null);
   const [editingUserId, setEditingUserId] = useState<string | null>(null);
   const [profilePrimaryBlockOpen, setProfilePrimaryBlockOpen] = useState(false);
@@ -484,6 +511,8 @@ export default function MiniApp({
   const [newCompetency, setNewCompetency] = useState('');
   const [showAllCompetencies, setShowAllCompetencies] = useState(false);
   const [teamError, setTeamError] = useState('');
+  const deletingUserRef = useRef(false);
+  const [userDeletion, setUserDeletion] = useState<{ userId: string; pending: boolean; error?: string }>();
   const [broadcastOpen, setBroadcastOpen] = useState(false);
   const [broadcastMode, setBroadcastMode] = useState<BroadcastFormDraft['mode']>('all');
   const [broadcastGroupIds, setBroadcastGroupIds] = useState<string[]>([]);
@@ -521,15 +550,35 @@ export default function MiniApp({
   const [facultyTaskDraft, setFacultyTaskDraft] = useState({ facultyId: '', competency: '', eventId: '', title: '', description: '', deadline: '', assignedTo: [] as string[], reminders: [] as any[] });
   const [facultyTaskErrors, setFacultyTaskErrors] = useState<Record<string, boolean>>({});
   const [editingFacultyTaskId, setEditingFacultyTaskId] = useState<string | null>(null);
+  const [workflowTaskId, setWorkflowTaskId] = useState<string | null>(null);
   const [newFacultyCompetency, setNewFacultyCompetency] = useState('');
   const [showAllFacultyCompetencies, setShowAllFacultyCompetencies] = useState(false);
   const [showFacultyPeople, setShowFacultyPeople] = useState(false);
   const [showAllFacultyTaskUsers, setShowAllFacultyTaskUsers] = useState(false);
-  const [showAllFacultyTasks, setShowAllFacultyTasks] = useState(false);
-  const [showAllFacultyBacklog, setShowAllFacultyBacklog] = useState(false);
   const [collapsedFacultyReminders, setCollapsedFacultyReminders] = useState<number[]>([]);
   const [editingFacultyUserId, setEditingFacultyUserId] = useState<string | null>(null);
   const [facultyEditDraft, setFacultyEditDraft] = useState({ realName: '', username: '', role: 'faculty_responsible' as User['role'], facultyId: '', competencies: [] as string[] });
+  const [facultyEditError, setFacultyEditError] = useState('');
+  const [facultyEditBusy, setFacultyEditBusy] = useState(false);
+  const [facultyEditUncertain, setFacultyEditUncertain] = useState(false);
+  const [facultyEditDenied, setFacultyEditDenied] = useState(false);
+  const facultyEditBusyRef = useRef(false);
+  const facultyEditLockedRef = useRef(false);
+  const facultyEditEpoch = useRef(0);
+  const facultyEditOwner = useRef('');
+  const facultyActorKey = `${currentUser.id}:${currentUser.role}`;
+  const facultyActorRef = useRef(facultyActorKey);
+  facultyActorRef.current = facultyActorKey;
+  useEffect(() => {
+    facultyEditEpoch.current++;
+    facultyEditBusyRef.current = false;
+    facultyEditLockedRef.current = false;
+    facultyEditOwner.current = '';
+    setEditingFacultyUserId(null);
+    setFacultyEditDraft({ realName: '', username: '', role: 'faculty_responsible', facultyId: '', competencies: [] });
+    setFacultyEditError(''); setFacultyEditBusy(false); setFacultyEditUncertain(false); setFacultyEditDenied(false);
+    return () => { facultyEditEpoch.current++; };
+  }, [facultyActorKey]);
   const tabScrollPositionsRef = useRef<Record<string, number>>({});
   const tabHistoryRef = useRef<string[]>([]);
   const editorReturnScrollRef = useRef<Record<string, number>>({});
@@ -593,6 +642,8 @@ export default function MiniApp({
 
   const availabilityConfig = useMemo(() => normalizeAvailabilityConfig(state.settings, slotWeekStart), [state.settings, slotWeekStart]);
   const { activeDays, hours } = availabilityConfig;
+  const smallSlotSpans = balancedSlotSpans(hours.length, 3);
+  const wideSlotSpans = balancedSlotSpans(hours.length, 4);
   const dirtyWeekIndexes = useMemo(() => Object.keys(dirtyWeekBaselines)
     .map((weekStart) => availabilityConfig.weekStarts.indexOf(weekStart))
     .filter((weekIndex) => weekIndex >= 0), [availabilityConfig.weekStarts, dirtyWeekBaselines]);
@@ -623,9 +674,6 @@ export default function MiniApp({
         setOutWeekIndexes((value) => align({ outWeekIndexes: value }).outWeekIndexes);
         const nextWeekStarts = new Set(normalizeAvailabilityConfig(state.settings, nextWeekStart).weekStarts);
         setDirtyWeekBaselines((value) => Object.fromEntries(Object.entries(value).filter(([weekStart]) => nextWeekStarts.has(weekStart))));
-        setExpandedWeekInfoIndex(null);
-        setWeekNameDraft('');
-        setWeekDescriptionDraft('');
         setSuggestions([]);
         setSlotNotice('Началась новая неделя. В конце списка добавлена пустая неделя.');
         setSlotWeekStart(nextWeekStart);
@@ -749,6 +797,7 @@ export default function MiniApp({
   const meetingDraftConflict = Boolean(editingMeetingId && meetingDraftBaseFingerprint && meetingDraftFingerprint(editingMeetingSource) !== meetingDraftBaseFingerprint);
 
   useEffect(() => {
+    if (!isCurrentSession()) return;
     if (restoredDraftUserRef.current === currentUser.id) return;
     restoredDraftUserRef.current = currentUser.id;
     const taskDraft = readLatestFormDraft<TaskFormDraft>(window.sessionStorage, currentUser.id, 'task');
@@ -811,6 +860,7 @@ export default function MiniApp({
   }, [currentUser.id]);
 
   useEffect(() => {
+    if (!isCurrentSession()) return;
     if (!showTaskForm || !taskDraftDirty) return;
     writeFormDraft(window.sessionStorage, {
       userId: currentUser.id, kind: 'task', entityId: editingTaskId || 'new', context: '',
@@ -824,6 +874,7 @@ export default function MiniApp({
   }, [currentUser.id, editingTaskId, showTaskForm, taskDraftDirty, taskDraftBaseline, taskDraftBaseVersion, taskTitle, taskDesc, taskCompetencies, taskDeadline, taskAssignedTo, taskAssignmentMode, taskSow, taskPriority, taskReminders, taskEventId]);
 
   useEffect(() => {
+    if (!isCurrentSession()) return;
     if (!showMeetingForm || !meetingDraftDirty) return;
     writeFormDraft(window.sessionStorage, {
       userId: currentUser.id, kind: 'meeting', entityId: editingMeetingId || 'new', context: '',
@@ -837,6 +888,7 @@ export default function MiniApp({
   }, [currentUser.id, editingMeetingId, showMeetingForm, meetingDraftDirty, meetingDraftBaseline, meetingDraftBaseFingerprint, meetingKind, meetingEventId, meetingTitle, meetingDate, meetingTime, meetingDuration, meetingTopic, meetingDescription, meetingType, meetingCompetency, participants]);
 
   useEffect(() => {
+    if (!isCurrentSession()) return;
     if (!broadcastOpen) return;
     if (!broadcastDraftDirty) {
       removeFormDraft(window.sessionStorage, currentUser.id, 'broadcast');
@@ -859,46 +911,7 @@ export default function MiniApp({
       } satisfies BroadcastFormDraft,
     });
   }, [broadcastBlocks, broadcastBody, broadcastDraftDirty, broadcastMode, broadcastOpen, broadcastRecipients, broadcastTitle, broadcastWeekIndex, broadcastDispatchMode, broadcastDate, broadcastTime, broadcastMisfirePolicy, broadcastGroupIds, currentUser.id]);
-  const profileAssignedTasks = state.tasks.filter((task) => taskAssigneeIds(task).includes(currentUser.id));
-  const profileCompletedTasks = allCompletedTasks.filter((task) => taskAssigneeIds(task).includes(currentUser.id));
-  const profileDatedCompletedTasks = profileCompletedTasks.filter((task) => (
-    Boolean(task.completedAt) && deadlineTimestamp(task.deadline) !== null
-  ));
-  const profileOnTimeTasks = profileDatedCompletedTasks.filter((task) => (
-    new Date(task.completedAt as string).getTime() <= (deadlineTimestamp(task.deadline) as number)
-  ));
-  const profileTimedTasks = profileCompletedTasks.filter((task) => Number(task.timeSpentMinutes) > 0);
-  const profileTrackedMinutes = profileTimedTasks.reduce((sum, task) => sum + Number(task.timeSpentMinutes), 0);
-  const profileAverageMinutes = profileTimedTasks.length
-    ? Math.round(profileTrackedMinutes / profileTimedTasks.length)
-    : null;
-  const profileCreatedTasks = state.tasks.filter((task) => task.creatorId === currentUser.id);
-  const profileCreatedCompletedTasks = profileCreatedTasks.filter((task) => task.status === 'completed');
-  const profileImportantTasks = allMyTasks.filter((task) => task.priority === 'important' || task.priority === 'critical');
-  const profileCompletedByCompetency = profileCompletedTasks.reduce<Record<string, number>>((acc, task) => {
-    const taskBlocks = taskCompetencyNames(task);
-    for (const competency of taskBlocks.length ? taskBlocks : ['Без блока']) acc[competency] = (acc[competency] || 0) + 1;
-    return acc;
-  }, {});
-  const profileTopCompetency = Object.entries(profileCompletedByCompetency)
-    .sort((a, b) => b[1] - a[1])[0]?.[0] || 'пока нет данных';
-  const profileAvailability = alignedSlots(state.availabilities[currentUser.id]);
-  const profileAvailableHours = activeDays.map((dayIndex) => profileAvailability[dayIndex] || [])
-    .reduce((sum, dayHours) => sum + dayHours.length, 0);
-  const profileAvailableDays = activeDays.map((dayIndex) => profileAvailability[dayIndex] || [])
-    .filter((dayHours) => dayHours.length > 0).length;
-  const profileBestAvailability = activeDays.map((dayIndex) => ({
-    day: dayLabels[dayIndex].full,
-    hours: (profileAvailability[dayIndex] || []).length,
-  })).sort((a, b) => b.hours - a.hours)[0];
-  const profileUnavailableDays = new Set(alignedUnavailableDays(state.availabilities[currentUser.id]).filter((day) => day < 7));
-  const profileSlotsCompleted = activeDays.every((dayIndex) => (
-    (profileAvailability[dayIndex] || []).length > 0 || profileUnavailableDays.has(dayIndex)
-  ));
-  const profileHasTaskHistory = profileAssignedTasks.length > 0 || profileCreatedTasks.length > 0;
   const profileAge = ageFromBirthday(currentUser.birthday);
-  const facultyTasks = state.tasks.filter((task) => task.facultyId && task.status !== 'cancelled');
-  const visibleFacultyTasks = showAllFacultyTasks ? facultyTasks : facultyTasks.slice(0, 3);
   const tasksByCompetency = filterTasksBySelectedEvent(state.tasks.filter((task) => task.status === 'completed')).reduce<Record<string, Task[]>>((acc, task) => {
     const key = taskCompetencyNames(task).join(' · ') || 'Без блока';
     if (!acc[key]) acc[key] = [];
@@ -911,22 +924,18 @@ export default function MiniApp({
     acc[key].push(task);
     return acc;
   }, {});
-  const facultyTasksByCompetency = state.tasks
-    .filter((task) => task.facultyId && task.status !== 'cancelled')
-    .reduce<Record<string, Task[]>>((acc, task) => {
-      const key = task.competency || 'Факультет';
-      if (!acc[key]) acc[key] = [];
-      acc[key].push(task);
-      return acc;
-    }, {});
   const teamUsers = [currentUser, ...coreTeamUsers.filter((user) => user.id !== currentUser.id)];
   const normalizedTeamSearch = teamSearch.trim().toLocaleLowerCase('ru');
   const filteredTeamUsers = normalizedTeamSearch
     ? teamUsers.filter((user) => `${user.realName} ${user.username}`.toLocaleLowerCase('ru').includes(normalizedTeamSearch))
     : teamUsers;
-  const visibleTeamUsers = showAllTeamUsers || normalizedTeamSearch ? filteredTeamUsers : filteredTeamUsers.slice(0, 3);
+  const visibleTeamUsers = showAllTeamUsers || normalizedTeamSearch ? filteredTeamUsers : filteredTeamUsers.slice(0, teamPreviewCount);
+  const inactiveTeamMatches = isAdminPanel && normalizedTeamSearch ? state.users.filter(user => user.active === false
+    && ['admin', 'organizer'].includes(user.role)
+    && `${user.realName} ${user.username}`.toLocaleLowerCase('ru').includes(normalizedTeamSearch)) : [];
   const calendarUsers = [currentUser, ...coreTeamUsers.filter((user) => user.id !== currentUser.id)];
-  const visibleCalendarUsers = showFullCalendar ? calendarUsers : calendarUsers.slice(0, 3);
+  const calendarPreviewCount = 5;
+  const visibleCalendarUsers = showFullCalendar ? calendarUsers : calendarUsers.slice(0, calendarPreviewCount);
   const competencies = state.competencies || [];
   const visibleCompetencies = showAllCompetencies ? competencies : competencies.slice(0, 3);
   const faculties = state.faculties || [];
@@ -944,30 +953,6 @@ export default function MiniApp({
       ))
     : facultyTaskUsers;
 
-  const availabilityByDay = useMemo(
-    () =>
-      dayLabels.map((day, dayIndex) => {
-        const people = coreTeamUsers.map((user) => ({
-          ...user,
-          daySlots: alignedSlots(state.availabilities[user.id])?.[dayIndex] || [],
-          unavailable: alignedUnavailableDays(state.availabilities[user.id]).includes(dayIndex),
-          outForWeek: alignedOutWeekIndexes(state.availabilities[user.id]).includes(0),
-        }));
-        const users = people.filter((user) => !user.outForWeek && user.daySlots.length > 0);
-        const unavailableUsers = people.filter((user) => user.unavailable || user.outForWeek);
-        const missingUsers = people.filter((user) => !user.outForWeek && user.daySlots.length === 0 && !user.unavailable);
-        return {
-          ...day,
-          dayIndex,
-          users,
-          missingUsers,
-          unavailableUsers,
-          count: users.length,
-          total: people.filter((user) => !user.outForWeek).length,
-        };
-      }),
-    [state.availabilities, state.users],
-  );
 
   const formatHours = (daySlots: number[] = []) => {
     if (daySlots.length === 0) return '—';
@@ -1013,6 +998,7 @@ export default function MiniApp({
   }, [availabilityConfig.weekStarts, configuredWeekCount, currentUser.id, dirtyWeekBaselines, slotWeekStart, state.availabilities]);
 
   useEffect(() => {
+    if (!isCurrentSession()) return;
     const restoreKey = `${currentUser.id}:${slotWeekStart}`;
     if (restoredSlotsDraftKeyRef.current === restoreKey) return;
     restoredSlotsDraftKeyRef.current = restoreKey;
@@ -1026,6 +1012,7 @@ export default function MiniApp({
   }, [currentUser.id, slotWeekStart]);
 
   useEffect(() => {
+    if (!isCurrentSession()) return;
     if (!dirtyWeekIndexes.length) {
       removeFormDraft(window.sessionStorage, currentUser.id, 'slots', 'availability', slotWeekStart);
       return;
@@ -1052,6 +1039,7 @@ export default function MiniApp({
   }, [activeDays]);
 
   const updateAvailabilitySettings = async (notifyTeam = false) => {
+    if (!isCurrentSession()) return;
     setSavingWeekCount(true);
     setSlotError('');
     setSlotNotice('');
@@ -1068,13 +1056,17 @@ export default function MiniApp({
           notifyTeam,
         }),
       });
+      if (!isCurrentSession()) return;
       const body = await response.json();
+      if (!isCurrentSession()) return;
       if (!response.ok) throw new Error(body.error || 'Не удалось изменить количество недель');
       await onRefreshState();
+      if (!isCurrentSession()) return;
       setSlotNotice(notifyTeam
         ? `Уведомление отправлено: ${body.notified || 0} получателей.`
         : `Настройки сохранены: ${body.activeDays.length} дн., ${String(body.startHour).padStart(2, '0')}:00–${String(body.endHour).padStart(2, '0')}:00.`);
     } catch (error: any) {
+      if (!isCurrentSession()) return;
       setSlotError(error.message || 'Не удалось изменить количество недель');
     } finally {
       setSavingWeekCount(false);
@@ -1150,6 +1142,7 @@ export default function MiniApp({
   };
 
   const findSuggestions = async () => {
+    if (!isCurrentSession()) return;
     setSuggestionError('');
     if (!suggestionDays.length) {
       setSuggestionError('Выбери хотя бы один день для поиска.');
@@ -1157,18 +1150,41 @@ export default function MiniApp({
     }
     setSuggesting(true);
     try {
-      const res = await fetch('/api/meeting/suggest', {
+      const weekStart = availabilityConfig.weekStarts[suggestionWeekIndex];
+      if (!weekStart) throw new Error('Выбери неделю заново.');
+      const duration = Number(suggestionDuration);
+      const dates = suggestionDays.map((day) => {
+        const date = new Date(weekStart + 'T00:00:00Z');
+        date.setUTCDate(date.getUTCDate() + day);
+        return date.toISOString().slice(0, 10);
+      });
+      const res = await fetch(usesJavaBackend ? '/api/v1/availability/suggestions' : '/api/meeting/suggest', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ days: suggestionDays, duration: Number(suggestionDuration), weekIndex: suggestionWeekIndex }),
+        body: JSON.stringify(usesJavaBackend ? { weekStart, dates, durationMinutes: duration * 60 }
+          : { days: suggestionDays, duration, weekIndex: suggestionWeekIndex }),
       });
+      if (!isCurrentSession()) return;
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Не удалось найти слоты');
-      if (data.success) {
-        setSuggestions(data.topSuggestions || []);
-        if (!data.topSuggestions?.length) setSuggestionError('Для выбранных дней и длительности пока нет подходящих слотов.');
-      }
+      if (!isCurrentSession()) return;
+      if (!res.ok) throw new Error(data.message || data.error || 'Не удалось найти слоты');
+      const results: MeetingSuggestion[] = usesJavaBackend
+        ? (data as (Pick<MeetingSuggestion, 'date' | 'count' | 'total' | 'canUsers' | 'cannotUsers'> & {
+          startMinute: number; endMinute: number; durationMinutes: number;
+        })[]).map(({ startMinute, endMinute, durationMinutes, ...item }) => ({
+          ...item,
+          weekIndex: suggestionWeekIndex,
+          dayIndex: suggestionDays[dates.indexOf(item.date)],
+          date: formatDateShort(item.date),
+          hour: startMinute / 60,
+          endHour: endMinute / 60,
+          duration: durationMinutes / 60,
+        }))
+        : data.topSuggestions || [];
+      setSuggestions(results);
+      if (!results.length) setSuggestionError('Для выбранных дней и длительности пока нет подходящих слотов.');
     } catch (error: any) {
+      if (!isCurrentSession()) return;
       setSuggestions([]);
       setSuggestionError(error.message || 'Не удалось найти слоты');
     } finally {
@@ -1185,12 +1201,18 @@ export default function MiniApp({
   };
 
   const applySuggestion = (suggestion: MeetingSuggestion) => {
+    if (!isCurrentSession()) return;
+    if (!showMeetingForm) {
+      rememberEditorScroll('meeting');
+      setShowMeetingForm(true);
+    }
+    setEditingMeetingId(null);
     setMeetingKind('meeting');
     setMeetingEventId('');
     setMeetingType('general');
     setMeetingTitle('Общее собрание');
     setMeetingDate(suggestion.date || nextDateForDay(suggestion.weekIndex * 7 + suggestion.dayIndex));
-    setMeetingTime(`${String(suggestion.hour).padStart(2, '0')}:00`);
+    setMeetingTime(formatDecimalHour(suggestion.hour));
     setMeetingDuration(String(suggestion.duration || 1));
   };
 
@@ -1212,6 +1234,7 @@ export default function MiniApp({
   };
 
   const saveWeek = async (weekIndex: number) => {
+    if (!isCurrentSession()) return;
     if (slotWeekStart !== currentWeekStart()) {
       setSlotError('Началась новая неделя. Обнови слоты и повтори сохранение.');
       return;
@@ -1229,6 +1252,7 @@ export default function MiniApp({
     const expectedVersion = dirtyWeekBaselines[targetWeekStart]
       ?? Number(state.availabilities[currentUser.id]?.weekVersions?.[targetWeekStart] || 0);
     const ok = await onSaveAvailability(targetWeekStart, weekDays, weekUnavailableDays, outWeekIndexes.includes(weekIndex), expectedVersion);
+    if (!isCurrentSession()) return;
     setSavingWeekIndex(null);
     if (ok && slotWeekStart === currentWeekStart()) {
       setDirtyWeekBaselines((current) => Object.fromEntries(Object.entries(current).filter(([weekStart]) => weekStart !== targetWeekStart)));
@@ -1237,6 +1261,7 @@ export default function MiniApp({
   };
 
   const resetMeetingForm = () => {
+    if (!isCurrentSession()) return;
     removeFormDraft(window.sessionStorage, currentUser.id, 'meeting', editingMeetingId || 'new');
     setEditingMeetingId(null);
     setShowMeetingForm(false);
@@ -1309,6 +1334,7 @@ export default function MiniApp({
   }, [editingMeetingId, showMeetingForm]);
 
   const submitMeeting = async (event: React.FormEvent) => {
+    if (!isCurrentSession()) return;
     event.preventDefault();
     setMeetingError('');
     if (meetingDraftConflict) {
@@ -1349,22 +1375,35 @@ export default function MiniApp({
 
     try {
       if (editingMeetingId) {
-        const res = await fetch('/api/meeting/update', {
+        const path = usesJavaBackend ? `/api/v1/meetings/${encodeURIComponent(editingMeetingId)}` : '/api/meeting/update';
+        const version = editingMeetingSource?.version;
+        if (usesJavaBackend && version === undefined) throw new Error('Обнови список встреч перед сохранением.');
+        const mutation = usesJavaBackend ? await resolveJavaMeetingMutation(payload, version) : null;
+        if (!isCurrentSession()) return;
+        const res = usesJavaBackend ? await idempotentPost(path, mutation, isCurrentSession, 'PATCH') : await fetch(path, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ meetingId: editingMeetingId, requesterId: currentUser.id, ...payload }),
         });
-        const body = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(body.error || 'Не удалось сохранить встречу.');
+        if (!isCurrentSession()) return;
+        const body = backendJson(path, res, await res.json().catch(() => ({})));
+        if (!isCurrentSession()) return;
+        if (!res.ok) {
+          if (res.status === 409 && usesJavaBackend) await onRefreshState();
+          throw new Error(body.error || 'Не удалось сохранить встречу.');
+        }
         resetMeetingForm();
         await onRefreshState();
+        if (!isCurrentSession()) return;
         return;
       }
 
       const ok = await onScheduleMeeting(payload);
+      if (!isCurrentSession()) return;
       if (ok) resetMeetingForm();
       else setMeetingError('Не удалось назначить встречу. Проверь поля и соединение.');
     } catch (error: any) {
+      if (!isCurrentSession()) return;
       setMeetingError(error.message || 'Не удалось сохранить встречу. Проверь соединение и попробуй ещё раз — черновик сохранён.');
     } finally {
       setSavingMeeting(false);
@@ -1405,19 +1444,26 @@ export default function MiniApp({
   };
 
   const setMeetingAttendance = async (meeting: Meeting, responseValue: 'yes' | 'no' | 'unanswered') => {
+    if (!isCurrentSession()) return;
     if (rsvpMeetingId) return;
     setRsvpMeetingId(meeting.id);
     setMeetingError('');
     try {
-      const response = await fetch('/api/meeting/rsvp', {
+      const path = usesJavaBackend ? `/api/v1/meetings/${encodeURIComponent(meeting.id)}/rsvp` : '/api/meeting/rsvp';
+      const response = await fetch(path, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ requesterId: currentUser.id, meetingId: meeting.id, response: responseValue }),
+        body: JSON.stringify(usesJavaBackend ? { response: responseValue }
+          : { requesterId: currentUser.id, meetingId: meeting.id, response: responseValue }),
       });
-      const body = await response.json();
+      if (!isCurrentSession()) return;
+      const body = backendJson(path, response, await response.json());
+      if (!isCurrentSession()) return;
       if (!response.ok) throw new Error(body.error || 'Не удалось обновить участие');
       await onRefreshState();
+      if (!isCurrentSession()) return;
     } catch (error: any) {
+      if (!isCurrentSession()) return;
       setMeetingError(error.message || 'Не удалось обновить участие.');
     } finally {
       setRsvpMeetingId(null);
@@ -1425,17 +1471,36 @@ export default function MiniApp({
   };
 
   const deleteMeeting = async (meetingId: string) => {
-    const confirmed = window.confirm('Удалить встречу? Это действие нельзя отменить.');
+    if (!isCurrentSession()) return;
+    const confirmed = window.confirm(usesJavaBackend ? 'Отменить встречу?' : 'Удалить встречу? Это действие нельзя отменить.');
     if (!confirmed) return;
+    if (usesJavaBackend) {
+      const version = state.meetings.find(meeting => meeting.id === meetingId)?.version;
+      if (version === undefined) { setMeetingError('Обнови список встреч перед отменой.'); return; }
+      const path = `/api/v1/meetings/${encodeURIComponent(meetingId)}/cancel`;
+      try {
+        const response = await idempotentPost(path, { expectedVersion: version }, isCurrentSession);
+        if (!isCurrentSession()) return;
+        const body = backendJson(path, response, await response.json().catch(() => ({})));
+        if (!isCurrentSession()) return;
+        if (!response.ok) setMeetingError(body.error || 'Не удалось отменить встречу.');
+        if (response.ok || response.status === 409) await onRefreshState();
+      } catch {
+        if (isCurrentSession()) setMeetingError('Не удалось отменить встречу. Проверь соединение.');
+      }
+      return;
+    }
     const res = await fetch('/api/meeting/delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ meetingId, requesterId: currentUser.id }),
     });
+    if (!isCurrentSession()) return;
     if (res.ok) onRefreshState();
   };
 
   const resetTaskForm = () => {
+    if (!isCurrentSession()) return;
     removeFormDraft(window.sessionStorage, currentUser.id, 'task', editingTaskId || 'new');
     setTaskTitle('');
     setTaskDesc('');
@@ -1507,6 +1572,7 @@ export default function MiniApp({
   }, [showTaskForm, taskDraftBaseline, taskFormSnapshot]);
 
   const submitTask = async (event: React.FormEvent) => {
+    if (!isCurrentSession()) return;
     event.preventDefault();
     setTaskError('');
     setTaskNotice('');
@@ -1550,16 +1616,21 @@ export default function MiniApp({
             ...payload,
           }),
         });
+        if (!isCurrentSession()) return;
         const body = await response.json();
+        if (!isCurrentSession()) return;
         if (!response.ok) throw new Error(body.error || 'Не удалось сохранить задачу');
         await onRefreshState();
+        if (!isCurrentSession()) return;
         setTaskNotice('Задача и исполнители обновлены.');
         ok = true;
       } catch (error: any) {
+        if (!isCurrentSession()) return;
         setTaskError(error.message || 'Не удалось сохранить задачу.');
       }
     } else {
       ok = await onCreateTask(payload);
+      if (!isCurrentSession()) return;
       if (!ok) setTaskError('Не удалось создать задачу. Проверь соединение и попробуй ещё раз — черновик сохранён.');
     }
     setSavingTask(false);
@@ -1596,6 +1667,7 @@ export default function MiniApp({
   };
 
   const completeTaskWithTime = async (includeTime: boolean) => {
+    if (!isCurrentSession()) return;
     if (!completingTaskId || savingCompletion) return;
     const hoursValue = Math.max(0, Number.parseInt(completionHours || '0', 10) || 0);
     const minutesValue = Math.max(0, Number.parseInt(completionMinutes || '0', 10) || 0);
@@ -1606,11 +1678,13 @@ export default function MiniApp({
       includeTime && totalMinutes > 0 ? totalMinutes : undefined,
       completionComment.trim() || undefined,
     );
+    if (!isCurrentSession()) return;
     setSavingCompletion(false);
     if (ok) closeCompletionPrompt(true);
   };
 
   const reopenCompletedTask = async () => {
+    if (!isCurrentSession()) return;
     if (!completingTaskId || savingCompletion) return;
     setSavingCompletion(true);
     setTaskError('');
@@ -1625,13 +1699,17 @@ export default function MiniApp({
           requesterId: currentUser.id,
         }),
       });
+      if (!isCurrentSession()) return;
       const body = await response.json();
+      if (!isCurrentSession()) return;
       if (!response.ok) throw new Error(body.error || 'Не удалось вернуть задачу в работу');
       await onRefreshState();
+      if (!isCurrentSession()) return;
       setTaskNotice('Задача снова в работе. Комментарий можно исправить при следующем завершении.');
       setSavingCompletion(false);
       closeCompletionPrompt(true);
     } catch (error: any) {
+      if (!isCurrentSession()) return;
       setTaskError(error.message || 'Не удалось вернуть задачу в работу.');
     } finally {
       setSavingCompletion(false);
@@ -1639,6 +1717,7 @@ export default function MiniApp({
   };
 
   const claimTask = async (taskId: string) => {
+    if (!isCurrentSession()) return;
     setTaskError('');
     const task = state.tasks.find((item) => item.id === taskId);
     if (!task || task.status !== 'open') {
@@ -1646,9 +1725,11 @@ export default function MiniApp({
       return;
     }
     await onClaimTask(taskId);
+    if (!isCurrentSession()) return;
   };
 
   const notifyTaskAssignees = async (taskId: string) => {
+    if (!isCurrentSession()) return;
     setTaskError('');
     setTaskNotice('');
     try {
@@ -1657,15 +1738,19 @@ export default function MiniApp({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ requesterId: currentUser.id, taskId }),
       });
+      if (!isCurrentSession()) return;
       const body = await response.json();
+      if (!isCurrentSession()) return;
       if (!response.ok) throw new Error(body.error || 'Не удалось отправить напоминание');
       setTaskNotice(`Напоминание отправляется ${body.queued || 0} исполнителям.`);
     } catch (error: any) {
+      if (!isCurrentSession()) return;
       setTaskError(error.message || 'Не удалось отправить напоминание.');
     }
   };
 
   const saveTaskComment = async (taskId: string, assigneeId: string, side: 'executor' | 'coordinator', text: string) => {
+    if (!isCurrentSession()) return false;
     setTaskError('');
     try {
       const response = await fetch('/api/task/comment', {
@@ -1673,18 +1758,23 @@ export default function MiniApp({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ requesterId: currentUser.id, taskId, assigneeId, side, text }),
       });
+      if (!isCurrentSession()) return false;
       const body = await response.json();
+      if (!isCurrentSession()) return false;
       if (!response.ok) throw new Error(body.error || 'Не удалось сохранить комментарий');
       await onRefreshState();
+      if (!isCurrentSession()) return false;
       setTaskNotice('Комментарий сохранён.');
       return true;
     } catch (error: any) {
+      if (!isCurrentSession()) return false;
       setTaskError(error.message || 'Не удалось сохранить комментарий.');
       return false;
     }
   };
 
   const deleteTask = async (taskId: string) => {
+    if (!isCurrentSession()) return;
     const task = state.tasks.find((item) => item.id === taskId);
     if (!task || !window.confirm(`Отменить задачу «${task.title}»? Она исчезнет из активных списков, исполнители получат уведомление, а запись останется в журнале.`)) return;
     setTaskError('');
@@ -1695,20 +1785,26 @@ export default function MiniApp({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ requesterId: currentUser.id, taskId }),
       });
+      if (!isCurrentSession()) return;
       const body = await response.json();
+      if (!isCurrentSession()) return;
       if (!response.ok) throw new Error(body.error || 'Не удалось отменить задачу');
       await onRefreshState();
+      if (!isCurrentSession()) return;
       setTaskNotice('Задача отменена и убрана из активных списков.');
     } catch (error: any) {
+      if (!isCurrentSession()) return;
       setTaskError(error.message || 'Не удалось отменить задачу.');
     }
   };
 
   const refreshPage = async () => {
+    if (!isCurrentSession()) return;
     if (refreshing) return;
     setRefreshing(true);
     setRefreshNotice('');
     const refreshed = await onRefreshState();
+    if (!isCurrentSession()) return;
     setRefreshNotice(refreshed ? 'Данные обновлены' : 'Не удалось обновить');
     setRefreshing(false);
     window.setTimeout(() => setRefreshNotice(''), 2500);
@@ -1738,6 +1834,7 @@ export default function MiniApp({
   };
 
   const submitBroadcast = async (event: React.FormEvent) => {
+    if (!isCurrentSession()) return;
     event.preventDefault();
     if (broadcastSaving) return;
     setBroadcastError('');
@@ -1792,11 +1889,12 @@ export default function MiniApp({
       const result = durableBroadcasts
         ? await broadcastJson(broadcastMode === 'groups' ? '/api/v1/broadcasts' : '/api/team/broadcast', { body: request, key: broadcastRequestKey(window.sessionStorage, currentUser.id, request, () => window.confirm('Поля изменены после запроса без подтверждённого результата. Сервер мог уже сохранить предыдущую рассылку. Проверь историю. Создать отдельную новую рассылку с изменёнными полями?')) })
         : await (async () => {
-          const response = await idempotentPost('/api/team/broadcast', request);
+          const response = await idempotentPost('/api/team/broadcast', request, isCurrentSession);
           const data = await response.json();
           if (!response.ok) throw new Error(data.error || 'Не удалось отправить рассылку');
           return data;
         })();
+      if (!isCurrentSession()) return;
       const broadcastId = broadcastMode === 'groups' ? result.id : result.broadcastId;
       if (broadcastMode === 'groups' && (!Number.isSafeInteger(result.targetCount) || result.targetCount < 1)) throw new Error('Сервер не подтвердил адресатов. Проверь историю и повтори запрос; черновик сохранён.');
       if (durableBroadcasts && (typeof broadcastId !== 'string' || !broadcastId)) {
@@ -1827,6 +1925,7 @@ export default function MiniApp({
       // Queue acceptance is already confirmed. A state refresh cannot undo it.
       void Promise.resolve().then(() => onRefreshState()).catch(() => {});
     } catch (error: any) {
+      if (!isCurrentSession()) return;
       const message = error instanceof TypeError || /failed to fetch|network/i.test(String(error?.message || ''))
         ? 'Нет соединения с сервером. Проверь интернет и повтори отправку — черновик сохранён.'
         : error.message || 'Не удалось отправить рассылку. Проверь соединение и повтори — черновик сохранён.';
@@ -1837,6 +1936,7 @@ export default function MiniApp({
   };
 
   const submitWorkEvent = async (event: React.FormEvent) => {
+    if (!isCurrentSession()) return;
     event.preventDefault();
     if (!isAdmin || eventSaving) return;
     setEventError('');
@@ -1859,7 +1959,9 @@ export default function MiniApp({
           endsAt: eventEndsAt,
         }),
       });
+      if (!isCurrentSession()) return;
       const body = await response.json();
+      if (!isCurrentSession()) return;
       if (!response.ok) throw new Error(body.error || 'Не удалось добавить мероприятие');
       setEventName('');
       setEventDescription('');
@@ -1869,7 +1971,9 @@ export default function MiniApp({
       setShowEventForm(false);
       setEventNotice(editingEventId ? 'Изменения мероприятия сохранены.' : 'Мероприятие добавлено и доступно в задачах.');
       await onRefreshState();
+      if (!isCurrentSession()) return;
     } catch (error: any) {
+      if (!isCurrentSession()) return;
       setEventError(error.message || 'Не удалось добавить мероприятие.');
     } finally {
       setEventSaving(false);
@@ -1897,6 +2001,7 @@ export default function MiniApp({
   };
 
   const setWorkEventStatus = async (workEvent: WorkEvent, status: WorkEvent['status']) => {
+    if (!isCurrentSession()) return;
     if (!isAdmin || eventSaving) return;
     setEventSaving(true);
     setEventError('');
@@ -1907,11 +2012,15 @@ export default function MiniApp({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ requesterId: currentUser.id, eventId: workEvent.id, status }),
       });
+      if (!isCurrentSession()) return;
       const body = await response.json();
+      if (!isCurrentSession()) return;
       if (!response.ok) throw new Error(body.error || 'Не удалось изменить мероприятие');
       setEventNotice(status === 'archived' ? 'Мероприятие завершено. Его задачи сохранены в истории.' : 'Мероприятие снова активно.');
       await onRefreshState();
+      if (!isCurrentSession()) return;
     } catch (error: any) {
+      if (!isCurrentSession()) return;
       setEventError(error.message || 'Не удалось изменить мероприятие.');
     } finally {
       setEventSaving(false);
@@ -1919,13 +2028,16 @@ export default function MiniApp({
   };
 
   const clearArchivedTasks = async () => {
+    if (!isCurrentSession()) return;
     if (!isAdmin) return;
     const previewResponse = await fetch('/api/task/archive/preview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ requesterId: currentUser.id }),
     });
+    if (!isCurrentSession()) return;
     const preview = await previewResponse.json();
+    if (!isCurrentSession()) return;
     if (!previewResponse.ok) return setTaskError(preview.error || 'Не удалось проверить архив');
     if (!preview.count) return setTaskNotice('Архив уже пуст. Активные задачи не затронуты.');
     const confirmed = window.confirm(`Удалить ${preview.count} архивных задач: выполнено — ${preview.completedCount}, отменено — ${preview.cancelledCount}? Открытые и активные задачи останутся.`);
@@ -1934,24 +2046,31 @@ export default function MiniApp({
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ requesterId: currentUser.id, taskIds: preview.taskIds }),
     });
+    if (!isCurrentSession()) return;
     const body = await response.json();
+    if (!isCurrentSession()) return;
     if (!response.ok) return setTaskError(body.error || 'Не удалось очистить архив');
     setTaskNotice(`Удалено архивных задач: ${body.removedCount}. Резервная копия: ${body.backupId}.`);
     await onRefreshState();
+    if (!isCurrentSession()) return;
   };
 
   const loadDeliveryIssues = async () => {
+    if (!isCurrentSession()) return;
     if (!isAdmin) return;
     setDeliveryJournalBusy(true);
     setDeliveryJournalError('');
     try {
       const response = await fetch('/api/notification-deliveries');
+      if (!isCurrentSession()) return;
       const result = await response.json();
+      if (!isCurrentSession()) return;
       if (!response.ok) throw new Error(result.error || 'Не удалось загрузить журнал доставки');
       const issues = (result.deliveries || []).filter((item: DeliveryIssue) => item.status === 'failed' || item.status === 'unknown');
       setDeliveryIssues(issues);
       setSelectedDeliveryIds((current) => current.filter((id) => issues.some((item: DeliveryIssue) => item.id === id)));
     } catch (error: any) {
+      if (!isCurrentSession()) return;
       setDeliveryJournalError(error.message || 'Не удалось загрузить журнал доставки');
     } finally {
       setDeliveryJournalBusy(false);
@@ -1959,22 +2078,28 @@ export default function MiniApp({
   };
 
   const toggleDeliveryJournal = async () => {
+    if (!isCurrentSession()) return;
     const next = !deliveryJournalOpen;
     setDeliveryJournalOpen(next);
     setDiagnosticsOpen(false);
     if (next) await loadDeliveryIssues();
+    if (!isCurrentSession()) return;
   };
 
   const loadDiagnostics = async () => {
+    if (!isCurrentSession()) return;
     if (!isAdmin || diagnosticsBusy) return;
     setDiagnosticsBusy(true);
     setDiagnosticsError('');
     try {
       const response = await fetch('/api/admin/diagnostics');
+      if (!isCurrentSession()) return;
       const result = await response.json().catch(() => ({}));
+      if (!isCurrentSession()) return;
       if (!response.ok) throw new Error(result.error || 'Не удалось получить состояние сервиса');
       setDiagnostics(result as OperationalDiagnostics);
     } catch (error: any) {
+      if (!isCurrentSession()) return;
       setDiagnosticsError(error.message || 'Не удалось получить состояние сервиса');
     } finally {
       setDiagnosticsBusy(false);
@@ -1982,13 +2107,16 @@ export default function MiniApp({
   };
 
   const toggleDiagnostics = async () => {
+    if (!isCurrentSession()) return;
     const next = !diagnosticsOpen;
     setDiagnosticsOpen(next);
     setDeliveryJournalOpen(false);
     if (next && !diagnostics) await loadDiagnostics();
+    if (!isCurrentSession()) return;
   };
 
   const retrySelectedDeliveries = async () => {
+    if (!isCurrentSession()) return;
     if (!selectedDeliveryIds.length || deliveryJournalBusy) return;
     setDeliveryJournalBusy(true);
     setDeliveryJournalError('');
@@ -1998,23 +2126,31 @@ export default function MiniApp({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ requesterId: currentUser.id, ids: selectedDeliveryIds }),
       });
+      if (!isCurrentSession()) return;
       const result = await response.json();
+      if (!isCurrentSession()) return;
       if (!response.ok) throw new Error(result.error || 'Не удалось повторить доставку');
       setSelectedDeliveryIds([]);
       await onRefreshState();
+      if (!isCurrentSession()) return;
       await loadDeliveryIssues();
+      if (!isCurrentSession()) return;
     } catch (error: any) {
+      if (!isCurrentSession()) return;
       setDeliveryJournalError(error.message || 'Не удалось повторить доставку');
       setDeliveryJournalBusy(false);
     }
   };
 
   const resetTaskSeason = async () => {
+    if (!isCurrentSession()) return;
     if (!isAdmin) return;
     const previewResponse = await fetch('/api/task/season-reset/preview', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ requesterId: currentUser.id }),
     });
+    if (!isCurrentSession()) return;
     const preview = await previewResponse.json();
+    if (!isCurrentSession()) return;
     if (!previewResponse.ok) return setTaskError(preview.error || 'Не удалось проверить задачи');
     if (!preview.count) return setTaskNotice('Задач для сезонного сброса нет.');
     const confirmation = window.prompt(`Сезонный сброс удалит все задачи (${preview.count}), включая активные. Перед удалением будет создана резервная копия. Введите: СБРОСИТЬ СЕЗОН`);
@@ -2023,28 +2159,43 @@ export default function MiniApp({
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ requesterId: currentUser.id, taskIds: preview.taskIds, confirmation }),
     });
+    if (!isCurrentSession()) return;
     const body = await response.json();
+    if (!isCurrentSession()) return;
     if (!response.ok) return setTaskError(body.error || 'Не удалось выполнить сезонный сброс');
     setTaskNotice(`Сезон сброшен: удалено задач — ${body.removedCount}. Резервная копия: ${body.backupId}.`);
     await onRefreshState();
+    if (!isCurrentSession()) return;
   };
 
   const addUser = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (!isCurrentSession()) return;
     if (!isAdmin) return;
-    const res = await idempotentPost('/api/user/add', {
+    setTeamError('');
+    try {
+      const res = await idempotentPost('/api/user/add', {
         requesterId: currentUser.id,
         realName: newUserRealName,
         username: newUserUsername,
         role: newUserRole,
         birthday: newUserBirthday,
-      });
-    if (res.ok) {
+      }, isCurrentSession);
+      if (!isCurrentSession()) return;
+      const body = await res.json();
+      if (!isCurrentSession()) return;
+      if (!res.ok) throw new Error(body.error || 'Не удалось добавить участника.');
+      if (body.success !== true || typeof body.user?.id !== 'string') {
+        throw new Error('Сервер не подтвердил добавление. Обнови список команды перед повторной попыткой.');
+      }
       setNewUserRealName('');
       setNewUserUsername('');
       setNewUserBirthday('');
       setShowAddUserForm(false);
       onRefreshState();
+    } catch (error) {
+      if (!isCurrentSession()) return;
+      setTeamError(error instanceof Error ? error.message : 'Не удалось добавить участника. Проверь соединение и обнови список команды перед повтором.');
     }
   };
 
@@ -2063,7 +2214,25 @@ export default function MiniApp({
     });
   };
 
+  const restoreTeamUser = async (user: User) => {
+    if (!isCurrentSession() || !isAdminPanel || restoringUserId) return;
+    if (!window.confirm(`Восстановить ${user.realName} (${user.username})? История сохранится, старые сессии и приглашения останутся недействительными. Для входа потребуется заново открыть бота.`)) return;
+    setRestoringUserId(user.id); setTeamError('');
+    try {
+      const response = await fetch('/api/user/restore', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId: user.id, expectedDeactivatedAt: user.deactivatedAt, confirmed: true }) });
+      if (!isCurrentSession()) return;
+      const body = await response.json();
+      if (!isCurrentSession()) return;
+      if (!response.ok || body.success !== true) throw new Error(body.error || 'Восстановление не подтверждено. Обнови список перед повтором.');
+      await onRefreshState();
+    } catch (error) {
+      if (isCurrentSession()) setTeamError(error instanceof Error ? error.message : 'Не удалось подтвердить восстановление. Обнови список перед повтором.');
+    } finally { if (isCurrentSession()) setRestoringUserId(''); }
+  };
+
   const updateUser = async (userId: string) => {
+    if (!isCurrentSession()) return;
     if (savingUserId) return;
     setSavingUserId(userId);
     setTeamError('');
@@ -2086,11 +2255,15 @@ export default function MiniApp({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
+      if (!isCurrentSession()) return;
       const body = await res.json();
+      if (!isCurrentSession()) return;
       if (!res.ok) throw new Error(body.error || 'Не удалось сохранить профиль');
       await onRefreshState();
+      if (!isCurrentSession()) return;
       setEditingUserId(null);
     } catch (error: any) {
+      if (!isCurrentSession()) return;
       setTeamError(error.message || 'Не удалось сохранить профиль.');
     } finally {
       setSavingUserId(null);
@@ -2105,6 +2278,7 @@ export default function MiniApp({
   };
 
   const saveAvatar = async (avatarDataUrl: string) => {
+    if (!isCurrentSession()) return;
     if (avatarSaving) return;
     setAvatarSaving(true);
     setTeamError('');
@@ -2114,11 +2288,15 @@ export default function MiniApp({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ requesterId: currentUser.id, userId: currentUser.id, avatarDataUrl }),
       });
+      if (!isCurrentSession()) return;
       const body = await response.json();
+      if (!isCurrentSession()) return;
       if (!response.ok) throw new Error(body.error || 'Не удалось сохранить аватар');
       await onRefreshState();
+      if (!isCurrentSession()) return;
       setAvatarEditorSource(null);
     } catch (error: any) {
+      if (!isCurrentSession()) return;
       setTeamError(error.message || 'Не удалось сохранить аватар.');
     } finally {
       setAvatarSaving(false);
@@ -2126,12 +2304,14 @@ export default function MiniApp({
   };
 
   const addCompetency = async () => {
+    if (!isCurrentSession()) return;
     if (!newCompetency.trim()) return;
     const res = await fetch('/api/competency/add', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ requesterId: currentUser.id, name: newCompetency.trim() }),
     });
+    if (!isCurrentSession()) return;
     if (res.ok) {
       setNewCompetency('');
       onRefreshState();
@@ -2139,22 +2319,26 @@ export default function MiniApp({
   };
 
   const deleteCompetency = async (name: string) => {
+    if (!isCurrentSession()) return;
     if (!window.confirm(`Удалить блок "${name}"? Он пропадёт у всех участников.`)) return;
     const res = await fetch('/api/competency/delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ requesterId: currentUser.id, name }),
     });
+    if (!isCurrentSession()) return;
     if (res.ok) onRefreshState();
   };
 
   const addFacultyCompetency = async () => {
+    if (!isCurrentSession()) return;
     if (!newFacultyCompetency.trim()) return;
     const res = await fetch('/api/faculty/competency/add', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ requesterId: currentUser.id, name: newFacultyCompetency.trim() }),
     });
+    if (!isCurrentSession()) return;
     if (res.ok) {
       setNewFacultyCompetency('');
       onRefreshState();
@@ -2162,19 +2346,23 @@ export default function MiniApp({
   };
 
   const deleteFacultyCompetency = async (name: string) => {
-    if (!window.confirm(`Удалить компетенцию факультетов "${name}"? Она пропадёт у всех ответственных.`)) return;
+    if (!isCurrentSession()) return;
+    if (!window.confirm(`Скрыть роль «${name}» из списка выбора? Прежние назначения участников сохранятся.`)) return;
     const res = await fetch('/api/faculty/competency/delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ requesterId: currentUser.id, name }),
     });
+    if (!isCurrentSession()) return;
     if (res.ok) onRefreshState();
   };
 
   const addFacultyUser = async (event: React.FormEvent) => {
+    if (!isCurrentSession()) return;
     event.preventDefault();
     if (!isAdmin) return;
-    const res = await idempotentPost('/api/faculty/user/add', { requesterId: currentUser.id, ...facultyUserDraft });
+    const res = await idempotentPost('/api/faculty/user/add', { requesterId: currentUser.id, ...facultyUserDraft }, isCurrentSession);
+    if (!isCurrentSession()) return;
     if (res.ok) {
       setFacultyUserDraft({ realName: '', username: '', role: 'faculty_responsible', facultyId: faculties[0]?.id || '', competencies: [] });
       onRefreshState();
@@ -2182,6 +2370,7 @@ export default function MiniApp({
   };
 
   const deleteFacultyUser = async (userId: string) => {
+    if (!isCurrentSession()) return;
     if (!isAdmin) return;
     const confirmed = window.confirm('Деактивировать ответственного факультета? История сохранится, вход и новые назначения будут отключены.');
     if (!confirmed) return;
@@ -2190,20 +2379,24 @@ export default function MiniApp({
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ requesterId: currentUser.id, userId }),
     });
+    if (!isCurrentSession()) return;
     if (res.status === 409) {
       const conflict = await res.json();
+      if (!isCurrentSession()) return;
       if (conflict.code === 'active_tasks_require_confirmation'
         && window.confirm(`${conflict.error}\nЗадач: ${conflict.impact?.activeTaskIds?.length || 0}. Продолжить?`)) {
         res = await fetch('/api/faculty/user/delete', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ requesterId: currentUser.id, userId, confirmTaskRelease: true }),
         });
+        if (!isCurrentSession()) return;
       } else if (conflict.error) window.alert(conflict.error);
     }
     if (res.ok) onRefreshState();
   };
 
   const createFacultyTask = async (event: React.FormEvent) => {
+    if (!isCurrentSession()) return;
     event.preventDefault();
     const nextErrors = {
       facultyId: !facultyTaskDraft.facultyId,
@@ -2223,7 +2416,8 @@ export default function MiniApp({
       };
     const res = editingFacultyTaskId
       ? await fetch('/api/faculty/task/update', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(facultyTaskBody) })
-      : await idempotentPost('/api/faculty/task/create', facultyTaskBody);
+      : await idempotentPost('/api/faculty/task/create', facultyTaskBody, isCurrentSession);
+    if (!isCurrentSession()) return;
     if (res.ok) {
       setFacultyTaskDraft({ facultyId: faculties[0]?.id || '', competency: '', eventId: '', title: '', description: '', deadline: '', assignedTo: [], reminders: [] });
       setFacultyTaskErrors({});
@@ -2234,27 +2428,62 @@ export default function MiniApp({
   };
 
   const startFacultyUserEdit = (user: User) => {
+    if (!isAdmin || facultyEditBusyRef.current || facultyEditLockedRef.current) return;
+    facultyEditEpoch.current++;
+    facultyEditOwner.current = facultyActorKey;
+    setFacultyEditError('');
     setEditingFacultyUserId(user.id);
     setFacultyEditDraft({
       realName: user.realName,
       username: user.username,
       role: user.role,
       facultyId: user.facultyId || '',
-      competencies: user.competencies || [],
+      competencies: user.primaryCompetency
+        ? [user.primaryCompetency, ...(user.competencies || []).filter(name => name !== user.primaryCompetency)]
+        : user.competencies || [],
     });
   };
 
   const updateFacultyUser = async (userId: string) => {
-    if (!isAdmin) return;
-    const res = await fetch('/api/faculty/user/update', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ requesterId: currentUser.id, userId, ...facultyEditDraft }),
-    });
-    if (res.ok) {
-      setEditingFacultyUserId(null);
-      onRefreshState();
+    if (!isCurrentSession()) return;
+    if (!isAdmin || facultyEditBusyRef.current || facultyEditLockedRef.current || facultyEditOwner.current !== facultyActorKey) return;
+    facultyEditBusyRef.current = true;
+    setFacultyEditBusy(true); setFacultyEditError('');
+    const epoch = facultyEditEpoch.current;
+    const current = () => facultyEditEpoch.current === epoch && facultyActorRef.current === facultyActorKey;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12_000);
+    const uncertain = () => {
+      facultyEditLockedRef.current = true;
+      setFacultyEditUncertain(true);
+      setFacultyEditError('Не удалось подтвердить сохранение. Обнови приложение и проверь карточку перед повтором.');
+    };
+    let saved = false;
+    try {
+      const res = await fetch('/api/faculty/user/update', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
+        body: JSON.stringify({ requesterId: currentUser.id, userId, ...facultyEditDraft }),
+      });
+      if (!isCurrentSession()) return;
+      const data = await res.json().catch(() => null);
+      if (!isCurrentSession()) return;
+      if (!current()) return;
+      if (res.status === 401 || res.status === 403) {
+        facultyEditLockedRef.current = true;
+        setFacultyEditDenied(true); setEditingFacultyUserId(null);
+        setFacultyEditDraft({ realName: '', username: '', role: 'faculty_responsible', facultyId: '', competencies: [] });
+        setFacultyEditError('Доступ изменился. Обнови приложение, чтобы подтвердить вход.');
+      } else if (res.status >= 500 || res.ok && data?.success !== true) uncertain();
+      else if (!res.ok) setFacultyEditError(typeof data?.error === 'string' ? data.error.slice(0, 300) : 'Не удалось сохранить. Проверь поля и повтори действие.');
+      else { saved = true; setEditingFacultyUserId(null); }
+    } catch {
+      if (!isCurrentSession()) return;
+      if (current()) uncertain();
+    } finally {
+      clearTimeout(timeout);
+      if (current()) { facultyEditBusyRef.current = false; setFacultyEditBusy(false); }
     }
+    if (saved && current()) onRefreshState();
   };
 
   const setFacultyTaskScope = (facultyId: string) => {
@@ -2300,25 +2529,48 @@ export default function MiniApp({
   };
 
   const deleteUser = async (userId: string) => {
-    if (userId === currentUser.id) return;
-    const confirmed = window.confirm('Деактивировать человека? История сохранится, но вход, рассылки и новые назначения будут отключены.');
+    if (!isCurrentSession() || userId === currentUser.id || deletingUserRef.current) return;
+    const confirmed = window.confirm('Удалить человека навсегда? Его аккаунт, личные сообщения, слоты и персональные назначения будут удалены. Это действие нельзя отменить.');
     if (!confirmed) return;
-    let res = await fetch('/api/user/delete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ requesterId: currentUser.id, userId }),
-    });
-    if (res.status === 409) {
-      const conflict = await res.json();
-      if (conflict.code === 'active_tasks_require_confirmation'
-        && window.confirm(`${conflict.error}\nЗадач: ${conflict.impact?.activeTaskIds?.length || 0}. Продолжить?`)) {
-        res = await fetch('/api/user/delete', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ requesterId: currentUser.id, userId, confirmTaskRelease: true }),
-        });
-      } else if (conflict.error) window.alert(conflict.error);
+
+    deletingUserRef.current = true;
+    setUserDeletion({ userId, pending: true });
+    const remove = async (confirmTaskRelease = false) => {
+      const response = await fetch('/api/user/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requesterId: currentUser.id, userId, confirmTaskRelease }),
+      });
+      const result = await response.json().catch(() => null);
+      return { response, result };
+    };
+    let deleted = false;
+    try {
+      let { response, result } = await remove();
+      if (!isCurrentSession()) return;
+      if (response.status === 409 && result?.code === 'active_tasks_require_confirmation') {
+        if (!window.confirm(`${result.error}\nЗадач: ${result.impact?.activeTaskIds?.length || 0}. Продолжить?`)) {
+          setUserDeletion(undefined);
+          return;
+        }
+        ({ response, result } = await remove(true));
+      }
+      if (!isCurrentSession()) return;
+      if (!response.ok || result?.success !== true) {
+        throw new Error(result?.error || `Не удалось удалить участника (HTTP ${response.status}).`);
+      }
+      deleted = true;
+      if (await onRefreshState() === false) throw new Error('Участник удалён. Обнови список команды, чтобы увидеть изменения.');
+      if (isCurrentSession()) setUserDeletion(undefined);
+    } catch (error) {
+      if (isCurrentSession()) setUserDeletion({
+        userId, pending: false,
+        error: deleted ? 'Участник удалён. Обнови список команды, чтобы увидеть изменения.'
+          : error instanceof Error && error.name !== 'TypeError' ? error.message : 'Сервер не ответил. Обнови список команды перед повтором.',
+      });
+    } finally {
+      deletingUserRef.current = false;
     }
-    if (res.ok) onRefreshState();
   };
 
   const pageTitle = {
@@ -2383,6 +2635,7 @@ export default function MiniApp({
     if (typeof webApp?.isVersionAtLeast === 'function' && !webApp.isVersionAtLeast('6.1')) return;
     const backButton = webApp?.BackButton;
     if (!backButton?.show || !backButton?.hide || !backButton?.onClick || !backButton?.offClick) return;
+    if (workflowTaskId) return; // The workflow card owns the nested BackButton/uncertain-save lock.
     const shouldShow = hasOpenEditor || activeTab === 'profile' || activeTab === 'admin';
     const goBack = () => {
       if (avatarEditorSource) return setAvatarEditorSource(null);
@@ -2407,49 +2660,57 @@ export default function MiniApp({
       backButton.offClick(goBack);
       if (shouldShow) backButton.hide();
     };
-  }, [activeTab, avatarEditorSource, broadcastOpen, completingTaskId, editingFacultyTaskId, editingFacultyUserId, editingUserId, hasOpenEditor, navigateBack, showAddUserForm, showEventForm, showMeetingForm, showTaskForm]);
+  }, [activeTab, avatarEditorSource, broadcastOpen, completingTaskId, editingFacultyTaskId, editingFacultyUserId, editingUserId, hasOpenEditor, navigateBack, showAddUserForm, showEventForm, showMeetingForm, showTaskForm, workflowTaskId]);
 
   return (
     <div className="mega-shell min-h-screen text-slate-950">
-      <header className="mega-header sticky top-0 z-30 overflow-hidden text-white">
-        <div className="mega-header-inner relative px-4 pb-3">
-          <div className="flex items-center justify-between gap-3">
-            <img className="mega-logo" src="/brand/megabattle-logo.svg" alt="ITMO MegaBattle" />
-            <div className="mega-profile-trigger min-w-0 flex-1 text-left">
-              <p className="mega-context truncate">{currentUser.realName} · {isAdmin ? 'администратор' : 'организатор'}</p>
-              <h1 className="mega-page-title line-clamp-2">{pageTitle}</h1>
+      <div className="mega-header-dock sticky top-0 z-30">
+        <header className={`mega-header ${isAdmin ? 'mega-header-admin' : ''} overflow-hidden text-white`}>
+          <div className="mega-header-inner relative px-4 pb-3">
+            <div className="flex items-center justify-between gap-3">
+              <img className="mega-logo" src="/brand/megabattle-logo.svg" alt="ITMO MegaBattle" />
+              <div className="mega-profile-trigger min-w-0 flex-1 text-left">
+                <p className="mega-context truncate">{currentUser.realName} · {isAdmin ? 'администратор' : 'организатор'}</p>
+                <h1 className="mega-page-title line-clamp-2">{pageTitle}</h1>
+              </div>
+              <div className={`mega-header-actions shrink-0 ${isAdmin ? 'grid grid-cols-2 gap-1.5' : 'flex items-center gap-2'}`}>
+                <button
+                  type="button"
+                  onClick={() => void refreshPage()}
+                  disabled={refreshing}
+                  className={`${iconButtonClass} ${isAdmin ? 'h-10 w-10' : 'h-11 w-11'} disabled:opacity-60`}
+                  title="Обновить данные"
+                  aria-label="Обновить данные страницы"
+                  aria-busy={refreshing}
+                >
+                  <ArrowClockwise className={`h-5 w-5 ${refreshing ? 'animate-spin' : ''}`} weight="bold" />
+                </button>
+                <button onClick={() => setDarkTheme((value) => !value)} className={`${iconButtonClass} ${isAdmin ? 'h-10 w-10' : 'h-11 w-11'}`} title="Тема" aria-label={darkTheme ? 'Включить светлую тему' : 'Включить тёмную тему'}>
+                  {darkTheme ? <Sun className="h-5 w-5" weight="regular" /> : <Moon className="h-5 w-5" weight="regular" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigateToTab('profile')}
+                  aria-current={activeTab === 'profile' ? 'page' : undefined}
+                  className={`${iconButtonClass} ${isAdmin ? 'h-10 w-10' : 'h-11 w-11'}`}
+                  title="Профиль"
+                  aria-label="Открыть профиль"
+                >
+                  <UserCircle className="h-6 w-6" weight="fill" />
+                </button>
+                {isAdmin && (
+                  <button type="button" onClick={() => navigateToTab('admin')} aria-current={activeTab === 'admin' ? 'page' : undefined} className={`${iconButtonClass} h-10 w-10`} title="Админская панель" aria-label="Админская панель">
+                    <Shield className="h-5 w-5" weight="fill" />
+                  </button>
+                )}
+              </div>
             </div>
-            <div className="mega-header-actions flex shrink-0 items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void refreshPage()}
-                disabled={refreshing}
-                className={`${iconButtonClass} h-11 w-11 disabled:opacity-60`}
-                title="Обновить данные"
-                aria-label="Обновить данные страницы"
-                aria-busy={refreshing}
-              >
-                <ArrowClockwise className={`h-5 w-5 ${refreshing ? 'animate-spin' : ''}`} weight="bold" />
-              </button>
-              <button onClick={() => setDarkTheme((value) => !value)} className={`${iconButtonClass} h-11 w-11`} title="Тема" aria-label={darkTheme ? 'Включить светлую тему' : 'Включить тёмную тему'}>
-                {darkTheme ? <Sun className="h-5 w-5" weight="regular" /> : <Moon className="h-5 w-5" weight="regular" />}
-              </button>
-              <button
-                type="button"
-                onClick={() => navigateToTab('profile')}
-                aria-current={activeTab === 'profile' ? 'page' : undefined}
-                className={`${iconButtonClass} h-11 w-11`}
-                title="Профиль"
-                aria-label="Открыть профиль"
-              >
-                <UserCircle className="h-6 w-6" weight="fill" />
-              </button>
-            </div>
-          </div>
-        </div>
-      </header>
 
-      <main className="mega-main mx-auto flex w-full max-w-3xl flex-col gap-4 px-4 pb-24 pt-4">
+          </div>
+        </header>
+      </div>
+
+      <main data-section={activeTab} className="mega-main mx-auto flex w-full max-w-3xl flex-col gap-4 px-4 pb-24 pt-4">
         {refreshNotice && (
           <div role="status" className={`rounded-2xl px-3 py-2 text-center text-sm font-black ${refreshNotice === 'Данные обновлены' ? 'bg-emerald-50 text-emerald-800' : 'bg-rose-50 text-rose-800'}`}>
             {refreshNotice}
@@ -2477,7 +2738,7 @@ export default function MiniApp({
                   <input type="file" accept="image/*" className="sr-only" onChange={(event) => { chooseAvatarFile(event.target.files?.[0]); event.currentTarget.value = ''; }} />
                 </label>
                 <div className="min-w-0">
-                  <h2 className="break-words text-lg font-black">{currentUser.realName}</h2>
+                  <h2 className="mega-profile-name break-words text-lg font-black">{currentUser.realName}</h2>
                   <a href={telegramLink(currentUser.username)} onClick={(event) => openTelegramProfile(event, telegramLink(currentUser.username))} className="text-sm font-bold text-[#0069E0]">
                     {currentUser.username}
                   </a>
@@ -2547,81 +2808,12 @@ export default function MiniApp({
                 </div>
               )}
 
-              {profileHasTaskHistory ? (
-                <div className="mt-5 grid grid-cols-2 overflow-hidden rounded-2xl border border-blue-100 bg-slate-50 sm:grid-cols-4">
-                  {[
-                    ['Завершено из назначенных', `${profileCompletedTasks.length} из ${profileAssignedTasks.length}`],
-                    ['Сейчас в работе', myTasks.length],
-                    ['В срок среди задач с дедлайном', profileDatedCompletedTasks.length ? `${profileOnTimeTasks.length} из ${profileDatedCompletedTasks.length}` : 'Нет задач с дедлайном'],
-                    ['Учтено времени', taskDurationText(profileTrackedMinutes) || 'Время пока не указано'],
-                  ].map(([label, value], index) => (
-                    <div key={String(label)} className={`min-w-0 p-3 ${index % 2 ? 'border-l border-blue-100' : ''} ${index > 1 ? 'border-t border-blue-100 sm:border-t-0 sm:border-l' : ''}`}>
-                      <div className="break-words text-lg font-black text-[#0069E0]">{value}</div>
-                      <div className="mt-1 text-xs font-bold text-slate-500">{label}</div>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <InlineNotice className="mt-5">Статистика появится после первой назначенной или созданной задачи.</InlineNotice>
-              )}
-
               <div className="mt-4 space-y-2 text-sm text-slate-600">
                 <InfoRow label="Главный блок" value={currentUser.primaryCompetency || 'не выбран'} />
                 <InfoRow label="Другие блоки" value={(currentUser.competencies || []).filter((item) => item !== currentUser.primaryCompetency).join(', ') || 'не выбраны'} />
-                <InfoRow label="Статус слотов" value={profileSlotsCompleted ? 'неделя сохранена' : 'нужно отметить'} />
               </div>
             </div>
 
-            {isAdmin && (
-              <button
-                type="button"
-                onClick={() => navigateToTab('admin')}
-                className={`${primaryButtonClass} py-4 text-base`}
-              >
-                <Shield className="h-5 w-5" weight="fill" />
-                Админская панель
-              </button>
-            )}
-
-            {profileHasTaskHistory && (
-              <div className="rounded-3xl border border-blue-100 bg-white p-5 shadow-sm">
-                <h3 className="text-lg font-black">Статистика задач</h3>
-                <p className="mt-1 text-sm font-semibold text-slate-500">Только задачи, которые были назначены тебе или созданы тобой</p>
-                <div className="mt-4 space-y-3 text-sm text-slate-600">
-                  <InfoRow label="Создано задач" value={String(profileCreatedTasks.length)} />
-                  <InfoRow label="Завершено из созданных" value={String(profileCreatedCompletedTasks.length)} />
-                  <InfoRow label="Важных сейчас в работе" value={String(profileImportantTasks.length)} />
-                  <InfoRow label="Блок завершённых задач" value={profileTopCompetency} />
-                  <InfoRow
-                    label="Время указано"
-                    value={`${profileTimedTasks.length} из ${profileCompletedTasks.length} выполненных`}
-                  />
-                </div>
-              </div>
-            )}
-
-            <div className="rounded-3xl border border-blue-100 bg-white p-5 shadow-sm">
-              <h3 className="text-lg font-black">Ритм недели</h3>
-              <p className="mt-1 text-sm font-semibold text-slate-500">Как распределены доступность и нагрузка</p>
-              <div className="mt-4 grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-blue-100 bg-blue-100">
-                {[
-                  ['Дней со слотами', `${profileAvailableDays} из ${activeDays.length}`],
-                  ['Свободных часов', profileAvailableHours],
-                  ['Самый свободный день', profileBestAvailability?.hours ? profileBestAvailability.day : 'Пока не отмечен'],
-                  ['Среднее время задачи', profileAverageMinutes ? taskDurationText(profileAverageMinutes) : 'Пока нет данных'],
-                ].map(([label, value]) => (
-                  <div key={String(label)} className="min-w-0 bg-slate-50 p-3">
-                    <div className="break-words text-base font-black text-[#0069E0]">{value}</div>
-                    <div className="mt-1 text-xs font-bold text-slate-500">{label}</div>
-                  </div>
-                ))}
-              </div>
-              {!profileSlotsCompleted && (
-                <p className="mt-4 rounded-2xl bg-blue-50 px-3 py-2 text-sm font-bold text-[#005BC4]">
-                  Для каждого рабочего дня выбери свободные часы или нажми «Не смогу», затем сохрани неделю.
-                </p>
-              )}
-            </div>
           </section>
         )}
 
@@ -2780,7 +2972,7 @@ export default function MiniApp({
             {adminSection === 'meetings' && (
               <div className="space-y-4">
                 {showMeetingForm && editingMeetingId && (
-                  <form ref={meetingFormRef} onSubmit={submitMeeting} className="scroll-mt-24 space-y-3 rounded-3xl border border-blue-100 bg-white p-4 shadow-sm animate-in fade-in slide-in-from-top-2 duration-200">
+                  <form ref={meetingFormRef} onSubmit={submitMeeting} className="mega-create-form scroll-mt-24 space-y-3 rounded-3xl border border-blue-100 bg-white p-4 shadow-sm animate-in fade-in slide-in-from-top-2 duration-200">
                     <div className="flex items-center justify-between gap-2">
                       <h2 className="font-black">{`Редактировать ${meetingKindText(meetingKind).accusative}`}</h2>
                       <button type="button" onClick={discardMeetingForm} className={miniButtonClass}><X className="h-4 w-4" /> Закрыть</button>
@@ -2908,52 +3100,24 @@ export default function MiniApp({
             {slotError && <div role="alert" className="rounded-2xl border border-amber-200 bg-amber-50 p-3 text-sm font-bold text-amber-800">{slotError}</div>}
             {slotNotice && <InlineNotice variant="success">{slotNotice}</InlineNotice>}
 
-            <div className="space-y-4">
+            <div className="mega-weeks space-y-4">
               {Array.from({ length: visibleWeeks }, (_, weekIndex) => {
                 const weekRange = `${formatDayMonth(dateForSlotDay(weekIndex * 7 + activeDays[0]))}–${formatDayMonth(dateForSlotDay(weekIndex * 7 + activeDays[activeDays.length - 1]))}`;
                 const weekDirty = dirtyWeekIndexes.includes(weekIndex);
                 const weekOut = outWeekIndexes.includes(weekIndex);
                 return (
-                <div key={availabilityConfig.weekStarts[weekIndex]} className="space-y-3">
-                  <div className="flex min-w-0 items-start gap-2 px-1">
-                    <div className="min-w-0 flex-1">
-                      {isAdmin ? (
-                        <button
-                          type="button"
-                          aria-expanded={expandedWeekInfoIndex === weekIndex}
-                          aria-controls={`week-info-${weekIndex}`}
-                          onClick={() => {
-                            const opening = expandedWeekInfoIndex !== weekIndex;
-                            setExpandedWeekInfoIndex(opening ? weekIndex : null);
-                            if (opening) {
-                              setWeekNameDraft(availabilityConfig.weekNames[weekIndex]);
-                              setWeekDescriptionDraft(availabilityConfig.weekDescriptions[weekIndex]);
-                            }
-                          }}
-                          className="mega-week-title flex max-w-full items-center gap-2 rounded-xl border border-slate-300 bg-white/70 px-3 py-2 text-left text-slate-950 shadow-sm"
-                        >
-                          <span className="min-w-0 flex-1 break-words">{availabilityConfig.weekNames[weekIndex]}</span>
-                          <CaretDown className={`h-4 w-4 shrink-0 transition-transform ${expandedWeekInfoIndex === weekIndex ? 'rotate-180' : ''}`} aria-hidden="true" />
-                        </button>
-                      ) : (
-                        <div className="mega-week-title max-w-full rounded-xl border border-slate-300 bg-white/70 px-3 py-2 text-slate-950">
-                          <span className="break-words">{availabilityConfig.weekNames[weekIndex]}</span>
-                        </div>
-                      )}
-                      <p className="mt-1 text-xs font-semibold text-slate-500">
-                        {weekRange}
-                      </p>
-                      {availabilityConfig.weekDescriptions[weekIndex] && (
-                        <p className="mt-1 whitespace-pre-wrap break-words text-xs font-semibold leading-relaxed text-slate-600">{availabilityConfig.weekDescriptions[weekIndex]}</p>
-                      )}
-                      {weekDirty && <p className="mt-1 text-xs font-black text-[#005BC4]">● Есть несохранённые изменения</p>}
+                <div key={availabilityConfig.weekStarts[weekIndex]} className="mega-week space-y-3">
+                  <div className="flex min-w-0 items-center justify-between gap-3 px-1">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="mega-week-number" aria-label={`Неделя ${weekIndex + 1}${weekIndex === 0 ? ', текущая' : ''}`}>{weekIndex + 1}</span>
+                      <p className="text-sm font-semibold text-slate-600">{weekRange}</p>
                     </div>
                     <button
                       type="button"
                       aria-pressed={weekOut}
-                      aria-describedby={`week-out-help-${weekIndex}`}
+                      aria-describedby={weekOut ? `week-out-help-${weekIndex}` : undefined}
                       onClick={() => toggleOutWeek(weekIndex)}
-                      className={`shrink-0 whitespace-nowrap rounded-full border px-3 py-2 text-xs font-black ${pressClass} ${
+                      className={`min-h-11 shrink-0 whitespace-nowrap rounded-full border px-3 py-2 text-xs font-black ${pressClass} ${
                         weekOut
                           ? 'border-rose-300 bg-rose-50 text-rose-800'
                           : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 active:bg-slate-100'
@@ -2963,35 +3127,8 @@ export default function MiniApp({
                     </button>
                   </div>
 
-                  <p id={`week-out-help-${weekIndex}`} className={`mx-1 text-xs font-semibold ${weekOut ? 'text-rose-700' : 'text-slate-500'}`}>
-                    {weekOut && 'Недоступен всю неделю. Отдельные дни и часы не отправятся.'}
-                  </p>
-
-                  {isAdmin && expandedWeekInfoIndex === weekIndex && (
-                    <div id={`week-info-${weekIndex}`} className="mx-1 rounded-2xl border border-blue-100 bg-white p-3 shadow-sm">
-                        <form className="space-y-3" onSubmit={async (event) => {
-                          event.preventDefault();
-                          if (!weekNameDraft.trim()) {
-                            setSlotError('Название недели не может быть пустым.');
-                            return;
-                          }
-                          setSlotError('');
-                          setSavingWeekInfoIndex(weekIndex);
-                          await onRenameAvailabilityWeek(weekIndex, availabilityConfig.weekStarts[weekIndex], weekNameDraft, weekDescriptionDraft);
-                          setSavingWeekInfoIndex(null);
-                        }}>
-                          <Field label="Название недели">
-                            <input maxLength={80} value={weekNameDraft} onChange={(event) => setWeekNameDraft(event.target.value)} className={inputClass} />
-                          </Field>
-                          <Field label="Описание недели">
-                            <textarea maxLength={600} rows={3} value={weekDescriptionDraft} onChange={(event) => setWeekDescriptionDraft(event.target.value)} className={inputClass} placeholder="Например, подготовка площадки и финальные согласования" />
-                          </Field>
-                          <button type="submit" disabled={savingWeekInfoIndex === weekIndex} className={`${primaryCompactButtonClass} w-full disabled:opacity-60`}>
-                            {savingWeekInfoIndex === weekIndex ? 'Сохраняю…' : 'Сохранить неделю'}
-                          </button>
-                        </form>
-                    </div>
-                  )}
+                  {weekDirty && <p className="px-1 text-xs font-black text-[#005BC4]">● Есть несохранённые изменения</p>}
+                  {weekOut && <p id={`week-out-help-${weekIndex}`} className="mx-1 text-xs font-semibold text-rose-700">Недоступен всю неделю. Отдельные дни и часы не отправятся.</p>}
 
                   {!weekOut && activeDayLabels.map((day) => {
                     const absoluteDayIndex = weekIndex * 7 + day.dayIndex;
@@ -3007,7 +3144,7 @@ export default function MiniApp({
                           </p>}
                         </div>
                         <div className="mb-3 grid grid-cols-2 gap-2">
-                          <button type="button" aria-pressed={selected.length === hours.length} onClick={() => selectWholeDay(absoluteDayIndex)} className={`${secondaryButtonClass} min-h-11 min-w-0 !rounded-2xl px-2.5`}>
+                          <button type="button" aria-pressed={selected.length === hours.length} onClick={() => selectWholeDay(absoluteDayIndex)} className={`${secondaryButtonClass} min-h-11 min-w-0 px-2.5`}>
                             {selected.length === hours.length ? 'Очистить' : 'Весь день'}
                           </button>
                           <button
@@ -3023,12 +3160,13 @@ export default function MiniApp({
                             Не смогу
                           </button>
                         </div>
-                        <div className="grid grid-cols-2 gap-2 min-[560px]:grid-cols-4">
-                          {hours.map((hour) => {
+                        <div className="mega-hour-grid">
+                          {hours.map((hour, hourIndex) => {
                             const active = selected.includes(hour);
                             return (
                               <button
                                 key={hour}
+                                style={{ '--slot-small-span': smallSlotSpans[hourIndex], '--slot-wide-span': wideSlotSpans[hourIndex] } as React.CSSProperties}
                                 type="button"
                                 aria-pressed={active}
                                 aria-label={`${active ? 'Выбрано' : 'Выбрать'}: ${formatHourRange(hour)}`}
@@ -3051,7 +3189,7 @@ export default function MiniApp({
                     <div className="flex flex-col gap-2 rounded-2xl border border-blue-100 bg-white p-2 min-[480px]:flex-row min-[480px]:items-center">
                       <div className="min-w-0 flex-1 px-2 py-1">
                         <p className="text-xs font-black text-[#005BC4]">Есть несохранённые изменения</p>
-                        <p className="mt-0.5 break-words text-xs font-semibold text-slate-600">{availabilityConfig.weekNames[weekIndex]} · {weekRange}</p>
+                        <p className="mt-0.5 break-words text-xs font-semibold text-slate-600">{weekRange}</p>
                       </div>
                       <button
                         type="button"
@@ -3072,19 +3210,19 @@ export default function MiniApp({
         )}
 
         {activeTab === 'meetings' && (
-          <section className="flex flex-col gap-4">
+          <section className="mega-meetings-workspace flex flex-col gap-4">
             {meetingError && !showMeetingForm && <div role="alert" className="rounded-2xl border border-rose-200 bg-rose-50 p-3 text-sm font-bold text-rose-800">{meetingError}</div>}
-            <div className="rounded-3xl border border-blue-100 bg-white p-4 shadow-sm">
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <h2 className="font-black">Общий календарь</h2>
-                  <p className="mt-1 text-xs font-semibold text-slate-500">Все свободные часы команды на текущей неделе</p>
-                </div>
+            <div className="mega-team-calendar rounded-3xl border border-blue-100 bg-white p-4 shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h2 className="font-black">Общий календарь</h2>
+                <div className="flex flex-wrap items-center gap-2">
+                {showFullCalendar && <button type="button" onClick={() => setShowFullCalendar(false)} className={miniButtonClass}><CaretUp aria-hidden="true" className="h-4 w-4" />Скрыть</button>}
                 <a href="https://docs.google.com/spreadsheets/d/16sbBKwmrUm2b6n7nZG2UYyjBk-8IkUaGJqEd-nQwtWo/edit?gid=1910422522#gid=1910422522" target="_blank" rel="noreferrer" className={miniButtonClass}>
                   <ArrowSquareOut className="h-4 w-4" /> Открыть ОСНОВА
                 </a>
+                </div>
               </div>
-              <div className="mt-4 overflow-x-auto rounded-2xl border border-slate-100">
+              <div className="mega-calendar-table mt-3 overflow-x-auto rounded-2xl border border-slate-100">
                 <table className="w-full min-w-[560px] border-collapse text-left text-xs">
                   <thead className="bg-slate-50 text-slate-500">
                     <tr>
@@ -3118,114 +3256,20 @@ export default function MiniApp({
                   </tbody>
                 </table>
               </div>
-              {calendarUsers.length > 3 && (
-                <ListDisclosure expanded={showFullCalendar} onToggle={() => setShowFullCalendar((value) => !value)} total={calendarUsers.length} className="mt-3" />
+              {calendarUsers.length > calendarPreviewCount && (
+                <ListDisclosure expanded={showFullCalendar} onToggle={() => setShowFullCalendar((value) => !value)} total={calendarUsers.length} collapsedCount={calendarPreviewCount} className="mt-3" />
               )}
             </div>
 
-            <div className="rounded-3xl border border-blue-100 bg-white p-4 shadow-sm">
-              <h2 className="font-black">Календарь свободных дней</h2>
-              <div className="mt-3 grid gap-1.5" style={{ gridTemplateColumns: `repeat(${activeDays.length}, minmax(0, 1fr))` }}>
-                {availabilityByDay.filter((day) => activeDays.includes(day.dayIndex)).map((day) => {
-                  const ratio = day.total ? day.count / day.total : 0;
-                  const expanded = expandedAvailabilityDay === dayLabels.findIndex((item) => item.short === day.short);
-                  const dayIndex = dayLabels.findIndex((item) => item.short === day.short);
-                  return (
-                    <button
-                      key={day.short}
-                      type="button"
-                      onClick={() => {
-                        setExpandedAvailabilityDay((value) => (value === dayIndex ? null : dayIndex));
-                        setExpandedAvailabilityGroup(null);
-                      }}
-                      className={`rounded-2xl border p-2 text-center ${pressClass} ${expanded ? 'border-[#0069E0] bg-blue-50 shadow-[0_8px_22px_rgba(0,105,224,0.12)]' : 'border-blue-100 bg-slate-50 hover:bg-blue-50 active:bg-blue-100'}`}
-                    >
-                      <div className="text-xs font-black text-slate-500">{day.short}</div>
-                      <div className="mt-2 text-lg font-black text-[#0069E0]">{day.count}</div>
-                      <div className="text-xs font-bold text-slate-400">из {day.total}</div>
-                      <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-blue-100">
-                        <div className="h-full rounded-full bg-[#0069E0]" style={{ width: `${Math.round(ratio * 100)}%` }} />
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-              {expandedAvailabilityDay !== null && availabilityByDay[expandedAvailabilityDay] && (
-                <div className="mt-4 rounded-2xl border border-blue-100 bg-blue-50/50 p-3">
-                  <div className="font-black">
-                    {dayLabels[expandedAvailabilityDay].full}, {formatDayMonth(dateForSlotDay(expandedAvailabilityDay))}
-                  </div>
-                  <p className="mt-1 text-xs font-semibold text-slate-500">Выбери список, чтобы посмотреть участников.</p>
-                  <div className="mt-3 space-y-2">
-                    <AvailabilityGroupDisclosure
-                      title="Отметились"
-                      count={availabilityByDay[expandedAvailabilityDay].users.length}
-                      expanded={expandedAvailabilityGroup === 'available'}
-                      onToggle={() => setExpandedAvailabilityGroup((value) => value === 'available' ? null : 'available')}
-                      countClassName="bg-blue-100 text-[#005BC4]"
-                    >
-                      {availabilityByDay[expandedAvailabilityDay].users.length === 0 ? (
-                        <AvailabilityEmptyState>Никто не отметил свободное время.</AvailabilityEmptyState>
-                      ) : availabilityByDay[expandedAvailabilityDay].users.map((user) => (
-                        <div key={user.id} className="flex min-w-0 items-center justify-between gap-3 rounded-xl bg-white px-3 py-2 text-sm">
-                          <div className="min-w-0">
-                            <div className="truncate font-black">{user.realName}</div>
-                            <a href={telegramLink(user.username)} onClick={(event) => openTelegramProfile(event, telegramLink(user.username))} className="block truncate text-xs font-bold text-[#0069E0]">{user.username}</a>
-                          </div>
-                          <div className="shrink-0 text-right font-black text-[#0069E0]">{formatHours(user.daySlots)}</div>
-                        </div>
-                      ))}
-                    </AvailabilityGroupDisclosure>
-
-                    <AvailabilityGroupDisclosure
-                      title="Не отметились"
-                      count={availabilityByDay[expandedAvailabilityDay].missingUsers.length}
-                      expanded={expandedAvailabilityGroup === 'missing'}
-                      onToggle={() => setExpandedAvailabilityGroup((value) => value === 'missing' ? null : 'missing')}
-                      countClassName="bg-amber-100 text-amber-700"
-                    >
-                      {availabilityByDay[expandedAvailabilityDay].missingUsers.length === 0 ? (
-                        <AvailabilityEmptyState>Все отметили этот день.</AvailabilityEmptyState>
-                      ) : availabilityByDay[expandedAvailabilityDay].missingUsers.map((user) => (
-                        <React.Fragment key={user.id}><AvailabilityPersonLink user={user} /></React.Fragment>
-                      ))}
-                    </AvailabilityGroupDisclosure>
-
-                    <AvailabilityGroupDisclosure
-                      title="Не смогут"
-                      count={availabilityByDay[expandedAvailabilityDay].unavailableUsers.length}
-                      expanded={expandedAvailabilityGroup === 'unavailable'}
-                      onToggle={() => setExpandedAvailabilityGroup((value) => value === 'unavailable' ? null : 'unavailable')}
-                      countClassName="bg-slate-200 text-slate-700"
-                    >
-                      {availabilityByDay[expandedAvailabilityDay].unavailableUsers.length === 0 ? (
-                        <AvailabilityEmptyState>Никто не выбрал «Не смогу».</AvailabilityEmptyState>
-                      ) : availabilityByDay[expandedAvailabilityDay].unavailableUsers.map((user) => (
-                        <div key={user.id} className="flex items-center justify-between gap-2">
-                          <div className="min-w-0 flex-1"><AvailabilityPersonLink user={user} /></div>
-                          {user.outForWeek && <span className="shrink-0 rounded-full bg-rose-100 px-2 py-1 text-[10px] font-black text-rose-700">В ауте всю неделю</span>}
-                        </div>
-                      ))}
-                    </AvailabilityGroupDisclosure>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="rounded-3xl border border-blue-100 bg-white p-4 shadow-sm">
-              <div className="flex items-center justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <h2 className="font-black">Лучшие слоты</h2>
-                  <p className="text-xs text-slate-500">По всей команде — с причиной недоступности</p>
-                </div>
-                <button onClick={findSuggestions} disabled={suggesting} className={`mega-primary-button min-w-[5.5rem] shrink-0 whitespace-nowrap rounded-full bg-[#0069E0] px-5 py-2.5 text-xs font-black text-white shadow-[0_10px_24px_rgba(0,105,224,0.28)] hover:bg-[#1677E8] active:bg-[#0058BD] ${pressClass} disabled:opacity-70`}>
+            <details open className="mega-best-slots group rounded-3xl border border-blue-100 bg-white p-4 shadow-sm">
+              <summary className="flex min-h-11 cursor-pointer items-center justify-between gap-3 font-black">Лучшие слоты<CaretDown aria-hidden="true" className="h-5 w-5 shrink-0 transition-transform group-open:rotate-180" /></summary>
+                <button onClick={findSuggestions} disabled={suggesting} className={`mega-suggestions-find mega-primary-button min-w-[5.5rem] shrink-0 whitespace-nowrap rounded-full bg-[#0069E0] px-5 py-2.5 text-xs font-black text-white shadow-[0_10px_24px_rgba(0,105,224,0.28)] hover:bg-[#1677E8] active:bg-[#0058BD] ${pressClass} disabled:opacity-70`}>
                   {suggesting ? 'Считаю...' : 'Найти'}
                 </button>
-              </div>
-              <div className="mt-4 space-y-3 rounded-2xl bg-slate-50 p-3">
+              <div className="space-y-3 rounded-2xl bg-slate-50 p-3">
                 <div>
                   <div className="mb-2 text-xs font-black text-slate-600">Неделя поиска</div>
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="mega-suggestion-weeks grid grid-cols-2 gap-2">
                     {Array.from({ length: configuredWeekCount }, (_, weekIndex) => (
                       <button
                         key={weekIndex}
@@ -3242,8 +3286,7 @@ export default function MiniApp({
                             : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
                         }`}
                       >
-                        <span className="block break-words">{availabilityConfig.weekNames[weekIndex]}</span>
-                        <span className="mt-0.5 block text-[10px] opacity-75">
+                        <span className="block">
                           {formatDayMonth(dateForSlotDay(weekIndex * 7))}–{formatDayMonth(dateForSlotDay(weekIndex * 7 + 6))}
                         </span>
                       </button>
@@ -3320,10 +3363,10 @@ export default function MiniApp({
                   ))
                 )}
               </div>
-            </div>
+            </details>
 
             {showMeetingForm && (
-            <form ref={meetingFormRef} onSubmit={submitMeeting} className="order-first scroll-mt-24 space-y-3 rounded-3xl border border-blue-100 bg-white p-4 shadow-sm animate-in fade-in slide-in-from-top-2 duration-200">
+            <form ref={meetingFormRef} onSubmit={submitMeeting} className="mega-create-form order-first scroll-mt-24 space-y-3 rounded-3xl border border-blue-100 bg-white p-4 shadow-sm animate-in fade-in slide-in-from-top-2 duration-200">
               <div className="flex min-w-0 items-start justify-between gap-2">
                 <h2 className="min-w-0 flex-1 break-words font-black">{editingMeetingId ? `Редактировать ${meetingKindText(meetingKind).accusative}` : 'Назначить событие'}</h2>
                 <button type="button" onClick={discardMeetingForm} className={`${miniButtonClass} shrink-0 whitespace-nowrap`}>
@@ -3413,7 +3456,7 @@ export default function MiniApp({
             </form>
             )}
 
-            <div className="order-first space-y-3">
+            <div className="mega-meeting-list order-first space-y-3">
               <div className="flex min-w-0 flex-col items-stretch gap-3 px-1 min-[420px]:flex-row min-[420px]:items-center min-[420px]:justify-between">
                 <div className="min-w-0">
                   <h2 className="font-black">Ближайшие и текущие встречи</h2>
@@ -3467,7 +3510,8 @@ export default function MiniApp({
                   return (
                     <div
                       key={meeting.id}
-                      className="overflow-hidden rounded-3xl border border-blue-100 bg-white p-4"
+                      data-expanded={expanded}
+                      className="mega-meeting-card overflow-hidden rounded-3xl border border-blue-100 bg-white p-4"
                     >
                       <div className="min-w-0">
                         <div className="flex min-w-0 flex-wrap items-start gap-2">
@@ -3487,6 +3531,8 @@ export default function MiniApp({
                         </div>
                       </div>
 
+                      <p className="mega-meeting-preview">{meeting.topic || meeting.description || 'Подробности встречи и список участников — внутри карточки.'}</p>
+
                       <div className="mt-3 border-t border-slate-100 pt-3">
                         <div className="grid grid-cols-2 gap-2">
                           <button type="button" disabled={rsvpMeetingId === meeting.id} onClick={() => void setMeetingAttendance(meeting, 'yes')} aria-pressed={currentResponse === 'yes'} className={`${miniButtonClass} min-w-0 disabled:opacity-60 ${currentResponse === 'yes' ? 'mega-rsvp-yes border-emerald-200 bg-emerald-100' : ''}`}>Приду</button>
@@ -3501,7 +3547,7 @@ export default function MiniApp({
                         onClick={() => setExpandedMeetingId(expanded ? null : meeting.id)}
                         className={`${secondaryButtonClass} mt-3 w-full justify-between`}
                       >
-                        <span>{expanded ? 'Скрыть подробности' : 'Подробнее'}</span>
+                        <span>{expanded ? 'Скрыть подробности' : 'Раскрыть'}</span>
                         {expanded ? <CaretUp className="h-4 w-4" /> : <CaretDown className="h-4 w-4" />}
                       </button>
 
@@ -3579,41 +3625,49 @@ export default function MiniApp({
 
         {activeTab === 'tasks' && (
           <section className="space-y-4">
-            <EventScopePicker
-              events={allEvents}
-              value={selectedTaskEventId}
-              onChange={(eventId) => {
-                if (taskDraftDirty && !window.confirm('Сменить фильтр и удалить несохранённый черновик задачи?')) return;
-                setSelectedTaskEventId(eventId);
-                resetTaskForm();
-                setShowTaskForm(false);
-                setTaskError('');
-              }}
-            />
-            <div className="rounded-3xl border border-blue-100 bg-white p-3">
-              <div className="mb-2 px-1 text-xs font-black uppercase tracking-wide text-slate-500">Какие задачи показать</div>
-              <Segmented
-                value={taskListView}
-                onChange={(value) => setTaskListView(value as typeof taskListView)}
-                label="Фильтр задач по участию"
-                options={[
-                  ['mine', 'Мои'],
-                  ['open', 'Свободные'],
-                  ['assigned', 'Назначенные мной'],
-                  ['completed', 'Завершённые'],
-                ]}
-              />
-            </div>
+            <details className="group/task-filters">
+              <summary className={`${secondaryButtonClass} mega-task-action w-full cursor-pointer list-none justify-between [&::-webkit-details-marker]:hidden`}>
+                Фильтры задач
+                <CaretDown className="h-4 w-4 shrink-0 transition-transform group-open/task-filters:rotate-180" aria-hidden="true" />
+              </summary>
+              <div className="mt-3 space-y-3">
+                <EventScopePicker
+                  events={allEvents}
+                  value={selectedTaskEventId}
+                  onChange={(eventId) => {
+                    if (taskDraftDirty && !window.confirm('Сменить фильтр и удалить несохранённый черновик задачи?')) return;
+                    setSelectedTaskEventId(eventId);
+                    resetTaskForm();
+                    setShowTaskForm(false);
+                    setTaskError('');
+                  }}
+                />
+                <div className="rounded-3xl border border-blue-100 bg-white p-3">
+                  <div className="mb-2 px-1 text-xs font-black uppercase tracking-wide text-slate-500">Какие задачи показать</div>
+                  <Segmented
+                    value={taskListView}
+                    onChange={(value) => setTaskListView(value as typeof taskListView)}
+                    label="Фильтр задач по участию"
+                    options={[
+                      ['mine', 'Мои'],
+                      ['open', 'Свободные'],
+                      ['assigned', 'Назначенные мной'],
+                      ['completed', 'Завершённые'],
+                    ]}
+                  />
+                </div>
+              </div>
+            </details>
             {taskError && <InlineNotice variant="error" focusOnMount>{taskError}</InlineNotice>}
             {taskNotice && <InlineNotice variant="success">{taskNotice}</InlineNotice>}
             {taskDraftNotice && <InlineNotice>{taskDraftNotice}</InlineNotice>}
             {taskDraftConflict && <InlineNotice variant="warning">Сохранение приостановлено: задача была изменена в другом окне.</InlineNotice>}
-            <button onClick={openTaskForm} className={primaryButtonClass}>
+            <button onClick={openTaskForm} className={`${primaryButtonClass} mega-task-action`}>
               {showTaskForm ? <Minus className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
               {showTaskForm ? 'Скрыть форму' : 'Создать задачу'}
             </button>
             {showTaskForm && (
-              <form onSubmit={submitTask} className="space-y-3 rounded-3xl border border-blue-100 bg-white p-4 shadow-sm animate-in fade-in slide-in-from-top-2 duration-200">
+              <form onSubmit={submitTask} className="mega-create-form space-y-3 rounded-3xl border border-blue-100 bg-white p-4 shadow-sm animate-in fade-in slide-in-from-top-2 duration-200">
                 <div className="flex items-center justify-between gap-3">
                   <h2 className="font-black">{editingTaskId ? 'Редактировать задачу' : 'Новая задача'}</h2>
                   <button type="button" onClick={discardTaskForm} className={miniButtonClass}><X className="h-4 w-4" /> Закрыть</button>
@@ -3780,12 +3834,16 @@ export default function MiniApp({
         )}
 
         {(activeTab === 'team' || (isAdminPanel && adminSection === 'team')) && (
-          <section className="space-y-4">
+          <section className="mega-team-workspace space-y-4">
             {teamError && <div role="alert" className="rounded-2xl border border-rose-200 bg-rose-50 p-3 text-sm font-bold text-rose-800">{teamError}</div>}
-            {isAdmin && <div className="grid grid-cols-2 items-start gap-2" aria-label="Состояние приложения">
+            <div className="mega-team-tools grid grid-cols-2 items-start gap-2" role="group" aria-label="Инструменты команды">
+                <button type="button" onClick={() => setBroadcastOpen((value) => !value)} className={`${teamToolButtonClass} col-span-2`} aria-expanded={broadcastOpen} aria-controls="broadcast-form">
+                  <span className="flex items-center gap-2"><PaperPlaneTilt className="h-4 w-4" /> Создать рассылку</span>
+                  {broadcastOpen ? <CaretUp className="h-4 w-4" /> : <CaretDown className="h-4 w-4" />}
+                </button>
             {isAdmin && (
               <div className="contents">
-                <button type="button" onClick={toggleDiagnostics} className={`${secondaryButtonClass} min-h-12 w-full justify-between px-3 text-xs`} aria-label="Состояние сервиса" aria-expanded={diagnosticsOpen} aria-controls="service-diagnostics">
+                <button type="button" onClick={toggleDiagnostics} className={teamToolButtonClass} aria-label="Состояние сервиса" aria-expanded={diagnosticsOpen} aria-controls="service-diagnostics">
                   <span className="flex min-w-0 items-center gap-2 text-left">
                     <Shield className="h-4 w-4 shrink-0" />
                     <span className="min-w-0 break-words">Сервис</span>
@@ -3793,7 +3851,7 @@ export default function MiniApp({
                   {diagnosticsOpen ? <CaretUp className="h-4 w-4 shrink-0" /> : <CaretDown className="h-4 w-4 shrink-0" />}
                 </button>
                 {state.settings?.notificationDeliverySummary && (
-                <button type="button" onClick={toggleDeliveryJournal} className={`${secondaryButtonClass} min-h-12 w-full justify-between px-3 text-xs`} aria-label="Доставка сообщений" aria-expanded={deliveryJournalOpen} aria-controls="delivery-journal">
+                <button type="button" onClick={toggleDeliveryJournal} className={teamToolButtonClass} aria-label="Доставка сообщений" aria-expanded={deliveryJournalOpen} aria-controls="delivery-journal">
                   <span className="flex min-w-0 items-center gap-2 text-left">
                     <Bell className="h-4 w-4 shrink-0" />
                     <span className="min-w-0 break-words">Доставки · {state.settings.notificationDeliverySummary.pending}/{state.settings.notificationDeliverySummary.attention}</span>
@@ -3894,12 +3952,9 @@ export default function MiniApp({
                 )}
               </div>
             )}
-            </div>}
-            <div className="rounded-3xl border border-blue-100 bg-white p-4 shadow-sm">
-                <button type="button" onClick={() => setBroadcastOpen((value) => !value)} className={`${secondaryButtonClass} w-full justify-between`} aria-expanded={broadcastOpen} aria-controls="broadcast-form">
-                  <span className="flex items-center gap-2"><PaperPlaneTilt className="h-4 w-4" /> Создать рассылку</span>
-                  {broadcastOpen ? <CaretUp className="h-4 w-4" /> : <CaretDown className="h-4 w-4" />}
-                </button>
+            </div>
+            {(broadcastOpen || durableBroadcasts) && (
+            <div className="mega-team-broadcast rounded-3xl border border-blue-100 bg-white p-4 shadow-sm">
                 {broadcastOpen && (
                   <form id="broadcast-form" onSubmit={submitBroadcast} className="mt-4 space-y-3">
                     <fieldset disabled={broadcastSaving} className="min-w-0 space-y-3">
@@ -4051,6 +4106,7 @@ export default function MiniApp({
                 )}
                 {durableBroadcasts && <BroadcastHistory userId={currentUser.id} users={state.users} revision={broadcastHistoryRevision} />}
             </div>
+            )}
             {isAdminPanel && (
               <button onClick={() => setShowAddUserForm((value) => !value)} className={primaryButtonClass}>
                 {showAddUserForm ? <Minus className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
@@ -4118,7 +4174,7 @@ export default function MiniApp({
               </div>
             )}
 
-            <div className="space-y-3">
+            <div className="mega-team-list space-y-3">
               <div className="flex flex-col items-stretch gap-2 px-1 min-[520px]:flex-row min-[520px]:items-end min-[520px]:justify-between">
                 <Field label="Поиск по команде" className="min-w-0 flex-1">
                   <div className="relative">
@@ -4140,7 +4196,7 @@ export default function MiniApp({
               </div>
               {state.users.length === 0 ? (
                 <EmptyState text="Пока в команде никого нет" />
-              ) : visibleTeamUsers.length === 0 ? (
+              ) : visibleTeamUsers.length === 0 && inactiveTeamMatches.length === 0 ? (
                 <EmptyState text="Никого не найдено" />
               ) : (
                 visibleTeamUsers.map((user) => {
@@ -4148,7 +4204,7 @@ export default function MiniApp({
                   const editing = editingUserId === user.id;
                   const detailsId = `team-user-${user.id}-details`;
                   return (
-                    <div key={user.id} className="rounded-3xl border border-blue-100 bg-white p-4 shadow-sm">
+                    <div key={user.id} className="mega-team-card rounded-3xl border border-blue-100 bg-white p-4 shadow-sm">
                       <div className="flex flex-col items-stretch gap-3 min-[440px]:flex-row min-[440px]:items-center min-[440px]:justify-between">
                         <div className="flex min-w-0 items-center gap-3">
                           <UserAvatar user={user} className="h-11 w-11 shrink-0 rounded-xl" />
@@ -4183,8 +4239,10 @@ export default function MiniApp({
                               <InfoRow label="Имя" value={user.realName} />
                               <InfoRow label="Telegram" value={user.username} href={telegramLink(user.username)} />
                               {(isAdminPanel || user.id === currentUser.id) && <InfoRow label="Дата рождения" value={formatDateShort(user.birthday) || 'не указана'} />}
-                              <InfoRow label="Связь с Telegram" value={user.registered ? 'подключена' : 'не подключена'} />
-                              {!user.registered && <InlineNotice>Чтобы подключиться, человеку нужно открыть бота и отправить команду /start.</InlineNotice>}
+                              <InfoRow label="Связь с Telegram" value={user.telegramConnected ? 'подтверждена' : 'нужно приглашение'} />
+                              {!user.telegramConnected && (isAdminPanel
+                                ? <TelegramInvite user={user} onRefresh={onRefreshState} inputClass={inputClass} />
+                                : <InlineNotice>Для подключения нужна личная ссылка от администратора команды.</InlineNotice>)}
                               <InfoRow label="Главный блок" value={user.primaryCompetency || 'не выбран'} />
                               <InfoRow label="Блоки" value={(user.competencies || []).join(', ') || 'не выбраны'} />
                               {(isAdminPanel || user.id === currentUser.id) && (
@@ -4194,13 +4252,14 @@ export default function MiniApp({
                                     Редактировать
                                   </button>
                                   {isAdminPanel && (
-                                    <button onClick={() => deleteUser(user.id)} disabled={user.id === currentUser.id} className={`${miniButtonClass} ml-auto border-rose-100 bg-rose-50 text-rose-600 disabled:opacity-40`}>
+                                    <button onClick={() => deleteUser(user.id)} disabled={user.id === currentUser.id || userDeletion?.pending} aria-busy={userDeletion?.userId === user.id && userDeletion.pending} className={`${miniButtonClass} ml-auto border-rose-100 bg-rose-50 text-rose-600 disabled:opacity-40`}>
                                       <Trash className="h-4 w-4" />
-                                      Деактивировать
+                                      {userDeletion?.userId === user.id && userDeletion.pending ? 'Удаляю…' : 'Удалить навсегда'}
                                     </button>
                                   )}
                                 </div>
                               )}
+                              {userDeletion?.userId === user.id && userDeletion.error && <InlineNotice variant="error">{userDeletion.error}</InlineNotice>}
                             </div>
                           ) : (
                             <div className="space-y-3">
@@ -4252,11 +4311,19 @@ export default function MiniApp({
                   );
                 })
               )}
-              {!normalizedTeamSearch && filteredTeamUsers.length > 3 && (
+              {inactiveTeamMatches.map(user => <div key={`inactive-${user.id}`} className="rounded-3xl border border-blue-100 bg-white p-4 shadow-sm">
+                <h3 className="font-black">{user.realName}</h3>
+                <p className="text-sm font-semibold">{user.username} · Участник отключён</p>
+                <Button className="mt-3" disabled={Boolean(restoringUserId)} onClick={() => void restoreTeamUser(user)}>
+                  {restoringUserId === user.id ? 'Восстанавливаю…' : 'Восстановить участника'}
+                </Button>
+              </div>)}
+              {!normalizedTeamSearch && filteredTeamUsers.length > teamPreviewCount && (
                 <ListDisclosure
                   expanded={showAllTeamUsers}
                   onToggle={() => setShowAllTeamUsers((value) => !value)}
                   total={filteredTeamUsers.length}
+                  collapsedCount={teamPreviewCount}
                 />
               )}
             </div>
@@ -4264,13 +4331,20 @@ export default function MiniApp({
         )}
 
         {(activeTab === 'faculties' || (isAdminPanel && adminSection === 'faculties')) && (
-          <section className="space-y-4">
+          <section className={`${isAdminPanel ? 'mega-faculty-workspace' : ''} space-y-4`}>
+            {isAdminPanel && <FacultyRegistrationQueue actorId={currentUser.id} inputClass={inputClass} onRefresh={onRefreshState} />}
+            {isAdminPanel && <React.Fragment key={`access-admin:${currentUser.id}:${currentUser.role}`}><FacultyAccessQueue actorId={currentUser.id} inputClass={inputClass} onRefresh={onRefreshState} faculties={state.faculties} /></React.Fragment>}
             {activeTab === 'faculties' && (
               <div className="rounded-3xl border border-blue-100 bg-white p-4 shadow-sm">
                 <h2 className="text-lg font-black">Факультеты</h2>
                 <p className="mt-1 text-sm font-semibold text-slate-500">Ответственные, компетенции и задачи мультифакультетского направления.</p>
               </div>
             )}
+            {activeTab === 'faculties' && <FacultyTaskControl actorId={currentUser.id} isCurrent={isCurrentSession} refreshToken={state.tasks} onCard={setWorkflowTaskId} onDenied={onRefreshState}
+              onEdit={id => { const task = state.tasks.find(task => task.id === id); if (!task || !isCurrentSession()) return; setEditingFacultyTaskId(id); setFacultyTaskErrors({}); setFacultyTaskDraft({ facultyId: task.facultyId || '', competency: task.competency || '', eventId: task.eventId || '', title: task.title, description: task.description, deadline: formatDateShort(task.deadline), assignedTo: taskAssigneeIds(task), reminders: task.reminders || [] }); setCollapsedFacultyReminders([]); }}
+              onCancel={id => { if (isCurrentSession()) void deleteTask(id); }}
+              createLabel={editingFacultyTaskId ? 'Продолжить редактирование' : 'Создать задачу'} onCreate={() => { if (!isCurrentSession()) return; const form = document.getElementById(editingFacultyTaskId ? 'mf-task-edit' : 'mf-task-create'); form?.scrollIntoView({ block: 'start' }); form?.querySelector<HTMLInputElement>('input[aria-label="Название"]')?.focus({ preventScroll: true }); }} />}
+
             {isAdminPanel && (
               <>
                 <div className="rounded-3xl border border-blue-100 bg-white p-4 shadow-sm">
@@ -4289,7 +4363,7 @@ export default function MiniApp({
                     ) : visibleFacultyCompetencies.map((name) => (
                       <span key={name} className="inline-flex items-center gap-2 rounded-full bg-blue-50 px-3 py-1.5 text-sm font-black text-[#0069E0]">
                         {name}
-                        <button type="button" onClick={() => deleteFacultyCompetency(name)} className="rounded-full p-0.5 text-[#0069E0] transition hover:bg-blue-100 active:scale-95">
+                        <button type="button" onClick={() => deleteFacultyCompetency(name)} aria-label={`Скрыть роль «${name}» из выбора`} title="Скрыть роль из выбора" className="rounded-full p-0.5 text-[#0069E0] transition hover:bg-blue-100 active:scale-95">
                           <X className="h-3.5 w-3.5" />
                         </button>
                       </span>
@@ -4344,6 +4418,8 @@ export default function MiniApp({
 
             {activeTab === 'faculties' && (
               <>
+                {facultyEditOwner.current === facultyActorKey && facultyEditError && <InlineNotice variant="error" focusOnMount>{facultyEditError}</InlineNotice>}
+                {facultyEditOwner.current === facultyActorKey && (facultyEditUncertain || facultyEditDenied) && <Button onClick={() => window.location.reload()}>Обновить приложение</Button>}
                 <div className="rounded-3xl border border-blue-100 bg-white p-4 shadow-sm">
                   <button type="button" onClick={() => setShowFacultyPeople((value) => !value)} className="flex w-full items-center justify-between gap-3 text-left">
                     <span className="font-black">Составы ответственных</span>
@@ -4366,7 +4442,7 @@ export default function MiniApp({
                             {people.length === 0 ? (
                               <div className="text-sm font-bold text-slate-400">Пока никого нет</div>
                             ) : people.map((user) => {
-                              const editing = editingFacultyUserId === user.id;
+                              const editing = editingFacultyUserId === user.id && facultyEditOwner.current === facultyActorKey;
                               return (
                                 <div key={user.id} className="rounded-xl bg-white px-3 py-2 text-sm">
                                   {!editing ? (
@@ -4376,13 +4452,18 @@ export default function MiniApp({
                                           <div className="font-black">{user.realName}</div>
                                           <a href={telegramLink(user.username)} onClick={(event) => openTelegramProfile(event, telegramLink(user.username))} className="font-bold text-[#0069E0]">{user.username}</a>
                                           <div className={`mt-1 inline-flex max-w-full break-words rounded-full px-2.5 py-1 text-xs font-black ${user.registered ? 'bg-emerald-50 text-emerald-800' : 'bg-slate-100 text-[#4D647A]'}`}>
-                                            {user.registered ? 'Telegram подключён' : 'Не подключён · отправьте /start'}
+                                            {user.telegramConnected ? 'Telegram подтверждён' : 'Нужно личное приглашение'}
                                           </div>
                                         </div>
                                         <div className="flex flex-wrap justify-end gap-2">
                                           <span className="rounded-full bg-blue-50 px-2.5 py-1 text-xs font-black text-[#0069E0]">{user.role === 'faculty_helper' ? user.competencies?.[0] || 'Роль не выбрана' : 'Ответственный'}</span>
                                         </div>
                                       </div>
+                                      {isAdmin && !user.telegramConnected && <details className="mt-2">
+                                        <summary className={`${secondaryButtonClass} min-h-11 cursor-pointer`}>Пригласить в бота</summary>
+                                        <TelegramInvite user={user} onRefresh={onRefreshState} inputClass={inputClass} />
+                                      </details>}
+                                      {isAdmin && <button type="button" disabled={facultyEditBusy || facultyEditUncertain || facultyEditDenied} onClick={() => startFacultyUserEdit(user)} className={`${miniButtonClass} mt-2`}>Изменить участника</button>}
                                       {user.competencies?.length ? (
                                         <div className="mt-2 flex flex-wrap gap-1">
                                           {user.competencies.map((name) => (
@@ -4393,7 +4474,7 @@ export default function MiniApp({
                                     </>
                                   ) : (
                                     <div className="space-y-3">
-                                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                      <fieldset disabled={facultyEditBusy || facultyEditUncertain} className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
                                         <Field label="Имя">
                                           <input value={facultyEditDraft.realName} onChange={(e) => setFacultyEditDraft((prev) => ({ ...prev, realName: e.target.value }))} className={inputClass} />
                                         </Field>
@@ -4415,16 +4496,18 @@ export default function MiniApp({
                                             <option value="faculty_helper">Помощник</option>
                                           </select>
                                         </Field>
-                                        <Field label="Компетенция">
-                                          <select value={facultyEditDraft.competencies[0] || ''} onChange={(e) => setFacultyEditDraft((prev) => ({ ...prev, competencies: e.target.value ? [e.target.value] : [] }))} className={selectClass}>
+                                        <Field label="Основная роль факультета" hint={facultyEditDraft.competencies[0] && !facultyCompetencies.includes(facultyEditDraft.competencies[0])
+                                          ? `Архивная роль: ${facultyEditDraft.competencies[0]}. Текущее назначение сохранится.` : undefined}>
+                                          <select value={facultyEditDraft.competencies[0] || ''} onChange={(e) => setFacultyEditDraft((prev) => ({ ...prev, competencies: e.target.value ? [e.target.value, ...prev.competencies.slice(1).filter(name => name !== e.target.value)] : [] }))} className={selectClass}>
                                             <option value="">Не выбрана</option>
+                                            {facultyEditDraft.competencies[0] && !facultyCompetencies.includes(facultyEditDraft.competencies[0]) && <option value={facultyEditDraft.competencies[0]}>{facultyEditDraft.competencies[0]} — архивная</option>}
                                             {facultyCompetencies.map((name) => <option key={name} value={name}>{name}</option>)}
                                           </select>
                                         </Field>
-                                      </div>
+                                      </fieldset>
                                       <div className="flex gap-2">
-                                        <button type="button" onClick={() => updateFacultyUser(user.id)} className={miniButtonClass}>Сохранить</button>
-                                        <button type="button" onClick={() => setEditingFacultyUserId(null)} className={miniButtonClass}>Отмена</button>
+                                        <button type="button" disabled={facultyEditBusy || facultyEditUncertain} onClick={() => updateFacultyUser(user.id)} className={miniButtonClass}>{facultyEditBusy ? 'Сохраняем…' : 'Сохранить'}</button>
+                                        <button type="button" disabled={facultyEditBusy || facultyEditUncertain} onClick={() => setEditingFacultyUserId(null)} className={miniButtonClass}>Отмена</button>
                                       </div>
                                     </div>
                                   )}
@@ -4438,7 +4521,8 @@ export default function MiniApp({
                   </div>
                 </div>
 
-                <form onSubmit={createFacultyTask} className="space-y-3 rounded-3xl border border-blue-100 bg-white p-4 shadow-sm">
+                {!editingFacultyTaskId && <div id="mf-task-create"><FacultyTaskBatchForm actorId={currentUser.id} isCurrent={isCurrentSession} onSaved={onRefreshState} events={activeEvents} /></div>}
+                {editingFacultyTaskId && <form id="mf-task-edit" onSubmit={createFacultyTask} className="space-y-3 rounded-3xl border border-blue-100 bg-white p-4 shadow-sm">
                   <h2 className="font-black">{editingFacultyTaskId ? 'Редактировать задачу' : 'Задача факультету'}</h2>
                   <Field label="Мероприятие">
                     <select value={facultyTaskDraft.eventId} onChange={(event) => setFacultyTaskDraft((current) => ({ ...current, eventId: event.target.value }))} className={selectClass}>
@@ -4551,117 +4635,8 @@ export default function MiniApp({
                       Отмена
                     </button>
                   )}
-                </form>
+                </form>}
 
-                <div className="rounded-3xl border border-blue-100 bg-white p-4 shadow-sm">
-                  <div className="flex items-center justify-between gap-3">
-                    <h2 className="font-black">Задачи факультетов</h2>
-                  </div>
-                  <div className="mt-3 space-y-3">
-                    {facultyTasks.length === 0 ? (
-                      <EmptyState text="Пока нет задач факультетам" />
-                    ) : (
-                      visibleFacultyTasks.map((task) => {
-                        const faculty = task.facultyId === 'all'
-                          ? { name: 'Все факультеты' }
-                          : faculties.find((item) => item.id === task.facultyId);
-                        const executors = taskAssigneeIds(task).map((id) => state.users.find((user) => user.id === id)?.realName).filter(Boolean).join(', ');
-                        const canEdit = isAdminPanel || task.creatorId === currentUser.id;
-                        return (
-                          <div key={task.id} className="rounded-2xl bg-slate-50 p-3">
-                            <div className="flex items-start justify-between gap-3">
-                              <div>
-                                <div className="font-black">{task.title}</div>
-                                <div className="mt-1 text-xs font-semibold text-slate-500">{faculty?.name || 'Факультет'} · {taskStatusText(task.status)} · дедлайн {formatDateShort(task.deadline)}</div>
-                                <div className="mt-2 text-sm text-slate-600">{task.description}</div>
-                                <div className="mt-1 text-xs text-slate-500">Исполнители: {executors || 'не выбраны'}</div>
-                              </div>
-                              {canEdit && (
-                                <div className="flex shrink-0 flex-col gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setEditingFacultyTaskId(task.id);
-                                      setFacultyTaskErrors({});
-                                      setFacultyTaskDraft({
-                                        facultyId: task.facultyId || '',
-                                        competency: task.competency || '',
-                                        eventId: task.eventId || '',
-                                        title: task.title,
-                                        description: task.description,
-                                        deadline: formatDateShort(task.deadline),
-                                        assignedTo: taskAssigneeIds(task),
-                                        reminders: task.reminders?.length ? task.reminders : [],
-                                      });
-                                      setCollapsedFacultyReminders([]);
-                                    }}
-                                    className={miniButtonClass}
-                                  >
-                                    <PencilSimple className="h-4 w-4" /> Редактировать
-                                  </button>
-                                  <button type="button" onClick={() => deleteTask(task.id)} className={`${miniButtonClass} border-rose-200 bg-rose-50 text-rose-700`}>
-                                    <Trash className="h-4 w-4" /> Отменить задачу
-                                  </button>
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                  {facultyTasks.length > 3 && (
-                    <ListDisclosure
-                      expanded={showAllFacultyTasks}
-                      onToggle={() => setShowAllFacultyTasks((value) => !value)}
-                      total={facultyTasks.length}
-                    />
-                  )}
-                </div>
-
-                <div className="rounded-3xl border border-blue-100 bg-white p-4 shadow-sm">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h2 className="font-black">Журнал задач факультетов</h2>
-                    <div className="flex flex-wrap gap-2">
-                      <a href="/api/integrations/google-sheets/task-log" target="_blank" rel="noreferrer" className={miniButtonClass}>
-                        <ArrowSquareOut className="h-4 w-4" />
-                        Таблица лога
-                      </a>
-                    </div>
-                  </div>
-                  <div className="mt-3 space-y-3">
-                    {Object.keys(facultyTasksByCompetency).length === 0 ? (
-                      <EmptyState text="В журнале пока нет задач" />
-                    ) : Object.entries(facultyTasksByCompetency).map(([name, tasks]) => (
-                      <div key={name} className="rounded-2xl bg-slate-50 p-3">
-                        <div className="font-black">{name}</div>
-                        <div className="mt-2 space-y-2">
-                          {tasks.slice(0, showAllFacultyBacklog ? tasks.length : 3).map((task) => {
-                            const creator = state.users.find((user) => user.id === task.creatorId);
-                            const executors = taskAssigneeIds(task).map((id) => state.users.find((user) => user.id === id)?.realName).filter(Boolean).join(', ');
-                            return (
-                              <div key={task.id} className="rounded-xl bg-white px-3 py-2 text-sm">
-                                <div className="font-black">{task.title}</div>
-                                <div className="mt-1 text-xs font-semibold text-slate-500">
-                                  {taskStatusText(task.status)} · назначено {formatDateShort(task.createdAt)} · дедлайн {formatDateShort(task.deadline)}
-                                </div>
-                                <div className="mt-1 text-xs text-slate-500">Автор: {creator?.realName || 'не указан'} · Исполнители: {executors || 'не выбраны'}</div>
-                                <div className="mt-2 text-sm text-slate-600">{task.description}</div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                  {facultyTasks.length > 3 && (
-                    <ListDisclosure
-                      expanded={showAllFacultyBacklog}
-                      onToggle={() => setShowAllFacultyBacklog((value) => !value)}
-                      total={facultyTasks.length}
-                    />
-                  )}
-                </div>
               </>
             )}
           </section>
@@ -4765,6 +4740,7 @@ const selectClass = 'min-w-0 max-w-full w-full appearance-none rounded-2xl borde
 const primaryButtonClass = `mega-primary-button flex w-full items-center justify-center gap-2 rounded-3xl bg-[#0069E0] px-5 py-3 text-sm font-black text-white shadow-[0_12px_28px_rgba(0,105,224,0.24)] hover:bg-[#1677E8] active:bg-[#0058BD] ${pressClass}`;
 const primaryCompactButtonClass = `mega-primary-button flex items-center justify-center gap-2 rounded-full bg-[#0069E0] px-4 py-2 text-xs font-black text-white shadow-[0_10px_24px_rgba(0,105,224,0.22)] hover:bg-[#1677E8] active:bg-[#0058BD] ${pressClass}`;
 const secondaryButtonClass = `mega-secondary-button flex items-center justify-center gap-2 rounded-full border border-blue-100 bg-blue-50 px-3 py-2 text-xs font-black text-[#0069E0] hover:bg-blue-100 active:bg-blue-200 ${pressClass}`;
+const teamToolButtonClass = `${secondaryButtonClass} min-h-12 w-full min-w-0`;
 const miniButtonClass = `mega-secondary-button flex min-w-0 items-center justify-center gap-1 rounded-full border border-blue-100 bg-blue-50 px-3 py-2 text-xs font-black text-[#0069E0] hover:bg-blue-100 active:bg-blue-200 ${pressClass}`;
 const iconButtonClass = `flex items-center justify-center rounded-full border border-white/25 bg-white/15 text-white backdrop-blur hover:bg-white/25 active:bg-white/30 ${pressClass}`;
 
@@ -5078,7 +5054,7 @@ function TaskList({
   const visibleTasks = showAll ? tasks : tasks.slice(0, 3);
 
   return (
-    <div className="space-y-3">
+    <div className="mega-task-list space-y-3">
       <div className="flex items-center justify-between gap-3 px-1">
         <h2 className="font-black">{title}</h2>
       </div>
@@ -5406,11 +5382,13 @@ function ListDisclosure({
   onToggle,
   total,
   className = '',
+  collapsedCount = 3,
 }: {
   expanded: boolean;
   onToggle: () => void;
   total: number;
   className?: string;
+  collapsedCount?: number;
 }) {
   return (
     <button
@@ -5425,7 +5403,7 @@ function ListDisclosure({
       className={`${secondaryButtonClass} mega-list-disclosure w-full shrink-0 ${className}`}
     >
       {expanded ? <Minus className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
-      {expanded ? 'Свернуть' : `Развернуть ${Math.max(0, total - 3)}`}
+      {expanded ? 'Свернуть' : `Развернуть ${Math.max(0, total - collapsedCount)}`}
     </button>
   );
 }

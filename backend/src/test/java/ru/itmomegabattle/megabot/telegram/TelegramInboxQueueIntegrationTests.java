@@ -24,7 +24,7 @@ class TelegramInboxQueueIntegrationTests {
 	@Autowired TelegramInbox inbox;@Autowired TelegramInboxQueue queue;
 	@Autowired TelegramCommandWorker commands;
 	@Autowired JdbcTemplate jdbc;@Autowired PlatformTransactionManager transactions;
-	@BeforeEach void clear() { jdbc.execute("truncate telegram_inbox,bot_messages,telegram_callback_effects"); }
+	@BeforeEach void clear() { jdbc.execute("truncate telegram_inbox,bot_messages,telegram_callback_effects cascade"); }
 	void accept(String bot,long update,long chat) {
 		inbox.accept(bot,("{\"update_id\":"+update+",\"message\":{\"chat\":{\"id\":"+chat+"},\"text\":\"/start\"}}")
 				.getBytes(StandardCharsets.UTF_8));
@@ -253,7 +253,7 @@ class TelegramInboxQueueIntegrationTests {
 	}
 	@Test @Timeout(60) void leaseExpiringDuringUnchangedRowLockWaitCannotApplyOrReject() throws Exception {
 		for(boolean apply:List.of(true,false)) {
-			jdbc.execute("truncate telegram_inbox");accept("123",1,51);var lease=claim().getFirst();
+			jdbc.execute("truncate telegram_inbox cascade");accept("123",1,51);var lease=claim().getFirst();
 			jdbc.update("update telegram_inbox set leased_until=clock_timestamp()+interval '2 seconds' where id=?",lease.id());
 			try(var pool=Executors.newSingleThreadExecutor()) {
 				var pending=new ArrayList<Future<Boolean>>();

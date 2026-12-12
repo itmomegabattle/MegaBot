@@ -41,14 +41,9 @@ class TelegramPrivateCommandHandler {
 		var text=message.path("text");var command=command(text.isString()?text.asText():null);
 		if(!text.isString() || !message.path("chat").path("type").asText().equals("private"))
 			throw new UnsupportedCommand(); // Preserve commands/groups/callbacks until their handlers exist.
-		var from=message.path("from");var chat=message.path("chat").path("id");var id=from.path("id");
-		if(!positive(id) || !positive(chat) || chat.longValue()!=id.longValue() || !positive(message.path("message_id"))
-				|| !positive(message.path("date")) || !from.path("is_bot").isBoolean() || from.path("is_bot").booleanValue()
-				|| message.has("sender_chat") || message.has("forward_origin") || message.has("via_bot") || message.has("business_connection_id")
-				|| !lease.chatKey().equals(lease.botId()+":chat:"+chat.longValue())) throw new InvalidPrivateCommand();
-		var username=optionalText(from,"username",64);var first=optionalText(from,"first_name",128);var last=optionalText(from,"last_name",128);
-		if(first==null) throw new InvalidPrivateCommand();
-		var user=identities.resolve(new VerifiedTelegramUser(id.longValue(),username,first,last));
+		var identity = privateSender(message, lease.botId(), lease.chatKey());
+		var chat = message.path("chat").path("id");
+		var user = identities.resolve(identity);
 		String reply;List<List<String>> keyboard;TelegramSlotDraftService.Panel panel=null;TelegramMeetingDraftService.Panel meetingPanel=null;ru.itmomegabattle.megabot.tasks.TelegramTaskText.Panel taskPanel=null;
 		if(command==null) {
 			if(user.isEmpty() || user.get().getRole().startsWith("faculty_"))throw new UnsupportedCommand();
@@ -125,6 +120,17 @@ class TelegramPrivateCommandHandler {
 		outbox.write("telegram_inbox",lease.id(),"telegram_command_reply","telegram:"+command+":"+lease.botId()+":"+lease.updateId(),
 				json.writeValueAsString(payload),now);
 	}
+	static VerifiedTelegramUser privateSender(JsonNode message, String botId, String chatKey) {
+		var from=message.path("from");var chat=message.path("chat").path("id");var id=from.path("id");
+		if(!positive(id) || !positive(chat) || chat.longValue()!=id.longValue() || !positive(message.path("message_id"))
+				|| !positive(message.path("date")) || !from.path("is_bot").isBoolean() || from.path("is_bot").booleanValue()
+				|| message.has("sender_chat") || message.has("forward_origin") || message.has("via_bot") || message.has("business_connection_id")
+				|| !chatKey.equals(botId+":chat:"+chat.longValue())) throw new InvalidPrivateCommand();
+		var username=optionalText(from,"username",64);var first=optionalText(from,"first_name",128);var last=optionalText(from,"last_name",128);
+		if(first==null) throw new InvalidPrivateCommand();
+		return new VerifiedTelegramUser(id.longValue(),username,first,last);
+	}
+
 	/** Exact aliases only; mentions and prefix lookalikes stay unhandled. */
 	static boolean replyMatchesInput(JsonNode reply,JsonNode input) {
 		var text=input.path("message").path("text");

@@ -76,7 +76,7 @@ async page => {
     ensure((await page.locator('#service-diagnostics').boundingBox()).y >= (await delivery.boundingBox()).y+(await delivery.boundingBox()).height, 'diagnostics must open below both controls');
     await delivery.click(); await page.locator('#delivery-journal').waitFor();
     ensure(await page.locator('#service-diagnostics').count()===0, 'only the selected admin panel stays open');
-    const teamExpand=page.getByRole('button',{name:'Развернуть 3',exact:true});
+    const teamExpand=page.getByRole('button',{name:width>=1024?'Развернуть 2':'Развернуть 3',exact:true});
     ensure((await teamExpand.boundingBox()).y > (await page.getByText('Участник 2',{exact:true}).boundingBox()).y, 'team disclosure above users');
     await teamExpand.click(); ensure(await page.getByText('Участник 5',{exact:true}).isVisible(), 'team expansion');
     ensure(!/[✓✔✅]/.test(await page.locator('.mega-shell').innerText()), 'checkmark glyph remains');

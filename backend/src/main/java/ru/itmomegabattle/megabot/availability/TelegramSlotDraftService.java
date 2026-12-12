@@ -79,14 +79,18 @@ public class TelegramSlotDraftService {
 
     /** Validation failures produce a bounded ack; no mutations occur until every source check passes. */
     public Panel beginEditing(String bot,long chat,long messageId,String id,long revision,String action) {
+        if (!callbackAllowed(bot, chat, messageId, id, revision, action)) return null;
+        return navigate(bot,chat,id,revision,action.substring(action.lastIndexOf(':')+1));
+    }
+
+    public boolean callbackAllowed(String bot,long chat,long messageId,String id,long revision,String action) {
         try {
             requireConfirmedPanel(bot,chat,messageId,id,revision);
             var stored=jdbc.sql("select panel::text from telegram_slot_drafts where id=:id").param("id",id).query(String.class).single();
             var markup=TelegramTransport.InlineKeyboard.parse(json.readTree(stored).path("markup"));
-            if(!action.startsWith("sl:"+id+":"+revision+":") || markup.rows().stream().flatMap(List::stream)
-                    .noneMatch(button->button.callbackData().equals(action)))return null;
-        }catch(ApiException stale) {return null;}
-        return navigate(bot,chat,id,revision,action.substring(action.lastIndexOf(':')+1));
+            return action.startsWith("sl:"+id+":"+revision+":") && markup.rows().stream().flatMap(List::stream)
+                    .anyMatch(button->button.callbackData().equals(action));
+        }catch(ApiException stale) {return false;}
     }
 
     /** Typed navigation trusts the verified private owner, never a supplied callback/message ID. */

@@ -383,6 +383,39 @@ try {
   assert.equal(JSON.parse(success.stdout).integrityOnly, true);
   assert.equal(JSON.parse(success.stdout).format, 'legacy-preflight-v1');
   assert.deepEqual(JSON.parse(success.stdout), legacyPreflightReport(inspectLegacySnapshot(original, checksum, 7)));
+  const reportFile = path.join(root, 'preflight.json');
+  const saved = JSON.parse(success.stdout);
+  const replay = ['--verify-report', reportFile, '--archive-file-checksum', saved.fileChecksum];
+  fs.writeFileSync(reportFile, success.stdout);
+  const matched = run([...args, ...replay]);
+  assert.equal(matched.status, 0, matched.stderr);
+  assert.equal(matched.stdout, success.stdout);
+
+  const repackedFile = path.join(root, 'repacked.json');
+  fs.writeFileSync(repackedFile, JSON.stringify({ ...envelope, extraEnvelopeField: true }));
+  const repacked = run(['--dry-run', repackedFile, ...args.slice(2), ...replay]);
+  assert.equal(repacked.status, 1);
+  assert.equal(repacked.stdout, '');
+  assert.deepEqual(JSON.parse(repacked.stderr), { passed: false, code: 'archive_file_checksum_mismatch' });
+  const repackedHash = inspectLegacySnapshot(fs.readFileSync(repackedFile, 'utf8'), checksum, 7).fileChecksum;
+  const staleReport = run(['--dry-run', repackedFile, ...args.slice(2), ...replay.slice(0, 3), repackedHash]);
+  assert.equal(staleReport.status, 1);
+  assert.equal(staleReport.stdout, '');
+  assert.deepEqual(JSON.parse(staleReport.stderr), { passed: false, code: 'preflight_report_mismatch' });
+
+  for (const [candidate, code] of [
+    [JSON.stringify({ ...saved, counts: { ...saved.counts, users: saved.counts.users + 1 } }), 'preflight_report_mismatch'],
+    [JSON.stringify({ ...saved, privateField: 'PRIVATE_REPORT_CANARY' }), 'preflight_report_mismatch'],
+    ['{PRIVATE_REPORT_CANARY', 'invalid_preflight_report'],
+    [' '.repeat(64 * 1024 + 1), 'preflight_report_too_large'],
+  ]) {
+    fs.writeFileSync(reportFile, candidate);
+    const denied = run([...args, ...replay]);
+    assert.equal(denied.status, 1);
+    assert.equal(denied.stdout, '');
+    assert.ok(!denied.stderr.includes('PRIVATE_REPORT_CANARY'));
+    assert.deepEqual(JSON.parse(denied.stderr), { passed: false, code });
+  }
   assert.deepEqual(JSON.parse(success.stdout).entityHashes, report.entityHashes);
   assert.equal(JSON.parse(success.stdout).fingerprintFormat, 'legacy-source-entities-v1');
   assert.ok(!Object.hasOwn(JSON.parse(success.stdout), 'availabilityProjection'));

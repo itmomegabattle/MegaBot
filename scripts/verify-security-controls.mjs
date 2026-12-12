@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, readdir, readFile } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
@@ -104,7 +104,7 @@ const fakeTelegram = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true, result: req.url.endsWith('/getMe')
       ? { id: 999, is_bot: true, username: 'security_test_bot' }
-      : req.url.endsWith('/sendMessage') ? { message_id: 1 } : true }));
+      : /\/send(?:Rich)?Message$/.test(req.url) ? { message_id: 1 } : true }));
   });
 });
 await new Promise((resolve) => fakeTelegram.listen(0, '127.0.0.1', resolve));
@@ -178,7 +178,11 @@ try {
   assert.match(csp, /frame-ancestors https:\/\/web\.telegram\.org https:\/\/\*\.telegram\.org/);
   assert.match(csp, /object-src 'none'/);
   assert.equal(page.headers.has('x-frame-options'), false, 'X-Frame-Options must not block Telegram framing');
-  assert.match(await page.text(), /https:\/\/telegram\.org\/js\/telegram-web-app\.js/);
+  const html = await page.text();
+  assert.doesNotMatch(html, /<script[^>]+src="https:\/\/telegram\.org/, 'Telegram SDK must not block HTML parsing');
+  const assets = await readdir(path.join(repoRoot, 'dist/assets'));
+  const scripts = await Promise.all(assets.filter(name => name.endsWith('.js')).map(name => readFile(path.join(repoRoot, 'dist/assets', name), 'utf8')));
+  assert.match(scripts.join('\n'), /https:\/\/telegram\.org\/js\/telegram-web-app\.js/);
 
   const adminCookie = await authenticate(100, 'admin');
   const memberCookie = await authenticate(200, 'member');

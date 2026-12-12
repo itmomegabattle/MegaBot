@@ -131,6 +131,7 @@ public class TaskService {
 		var assigned=assignees(id);
 		if ("cancel".equals(action)) {
 			coordinator(task,actor);
+			plainWorkflow(task);
 			if ("cancelled".equals(task.status())) return view(task,actor);
 			version(task,expectedVersion);
 			jdbc.sql("update tasks set status='cancelled',completed_at=null,completed_by=null,time_spent_minutes=null,cancelled_at=:now,cancelled_by=:actor,version=version+1,updated_at=now() where id=:id")
@@ -173,6 +174,7 @@ public class TaskService {
 		TaskMaintenanceGate.shared(jdbc);
 		var task=require(id,true); access(task,actor);
 		if (!"admin".equals(actor.role()) && !assignees(id).contains(actor.id())) throw forbidden();
+		plainWorkflow(task);
 		if (!TaskRules.transition(task.status(),request.status())) return view(task,actor);
 		version(task,request.expectedVersion());
 		if ("cancelled".equals(request.status())) throw TaskRules.bad("use_cancel_command","Используйте команду отмены");
@@ -398,7 +400,8 @@ public class TaskService {
 		return new TaskRow(row.getString("id"),row.getString("title"),row.getString("description"),row.getString("sow"),row.getString("priority"),
 				row.getString("status"),row.getString("event_id"),row.getBoolean("faculty_all")?"all":row.getString("faculty_id"),row.getString("creator_id"),instant(row,"due_at"),
 				row.getString("completed_by"),instant(row,"completed_at"),(Integer)row.getObject("time_spent_minutes"),row.getLong("version"),
-				instant(row,"created_at"),instant(row,"cancelled_at"),row.getString("cancelled_by"),row.getString("legacy_deadline"));
+				instant(row,"created_at"),instant(row,"cancelled_at"),row.getString("cancelled_by"),row.getString("legacy_deadline"),
+				row.getObject("legacy_faculty_workflow") != null);
 	}
 	private Instant instant(java.sql.ResultSet row,String field) throws java.sql.SQLException { var value=row.getTimestamp(field); return value==null?null:value.toInstant(); }
 	private List<String> assignees(String id) { return jdbc.sql("select user_id from task_assignees where task_id=:id order by user_id").param("id",id).query(String.class).list(); }
@@ -412,7 +415,11 @@ public class TaskService {
 		if(!core(actor) || (!"admin".equals(actor.role()) && !actor.id().equals(task.creatorId()))) throw forbidden();
 	}
 	private void editable(TaskRow task) {
+		plainWorkflow(task);
 		if(List.of("completed","cancelled").contains(task.status())) throw TaskRules.conflict("task_closed","Сначала верните задачу в работу");
+	}
+	private void plainWorkflow(TaskRow task) {
+		if(task.legacyFacultyWorkflow()) throw TaskRules.conflict("legacy_faculty_workflow_read_only","История факультетской задачи доступна только для чтения");
 	}
 	private void version(TaskRow task,long version) { if(task.version()!=version) throw TaskRules.conflict("stale_version","Задача уже изменилась"); }
 	private boolean core(AuthenticatedUser actor) { return List.of("admin","organizer").contains(actor.role()); }
@@ -421,5 +428,5 @@ public class TaskService {
 	private String encode(Object value) { try { return json.writeValueAsString(value); } catch(Exception error) { throw new IllegalStateException("Cannot serialize task event",error); } }
 	private record TaskRow(String id,String title,String description,String sow,String priority,String status,String eventId,
 			String facultyId,String creatorId,Instant dueAt,String completedBy,Instant completedAt,Integer minutes,long version,
-			Instant createdAt,Instant cancelledAt,String cancelledBy,String legacyDeadline) {}
+			Instant createdAt,Instant cancelledAt,String cancelledBy,String legacyDeadline,boolean legacyFacultyWorkflow) {}
 }

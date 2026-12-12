@@ -71,7 +71,7 @@ class TelegramStartIntegrationTests {
 		member("invited",null,"alice","organizer");
 		for(var field:Map.of("chat",Map.of("id",43,"type","private"),"from",Map.of("id",42,"is_bot",true,"first_name","Тест","username","alice"),
 				"forward_origin",Map.of("type","user"),"message_id","1").entrySet()) {
-			jdbc.execute("truncate telegram_inbox");var root=json.readTree(message(1,42,"alice","/start"));
+			jdbc.execute("truncate telegram_inbox cascade");var root=json.readTree(message(1,42,"alice","/start"));
 			((tools.jackson.databind.node.ObjectNode)root.path("message")).set(field.getKey(),json.valueToTree(field.getValue()));
 			inbox.accept("123",json.writeValueAsBytes(root));assertThat(worker.processOne("123")).isTrue();
 			assertThat(jdbc.queryForObject("select status from telegram_inbox",String.class)).isEqualTo("failed");

@@ -69,16 +69,17 @@ await writeFile(databasePath, JSON.stringify({
 }, null, 2));
 
 const fakeTelegram = http.createServer((req, res) => {
-  if (req.url.includes('/sendMessage')) telegramSendCount += 1;
+  const sendsMessage = /\/send(?:Rich)?Message$/.test(req.url);
+  if (sendsMessage) telegramSendCount += 1;
   req.resume();
   req.on('end', () => {
     const reply = () => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true, result: req.url.endsWith('/getMe')
         ? { id: 999, is_bot: true, username: 'concurrency_test_bot' }
-        : req.url.includes('/sendMessage') ? { message_id: telegramSendCount } : true }));
+        : sendsMessage ? { message_id: telegramSendCount } : true }));
     };
-    if (req.url.includes('/sendMessage')) setTimeout(reply, 75);
+    if (sendsMessage) setTimeout(reply, 75);
     else reply();
   });
 });
@@ -270,16 +271,27 @@ try {
   assert.equal((await storedState()).tasks.find((task) => task.id === openTask.data.task.id)?.assignedTo?.length, 1);
 
   const backupPath = `${databasePath}.backup`;
+  assert.equal((await request('/api/mf/roles', { cookie: adminCookie })).data.initialized, false);
+  assert.equal((await request('/api/faculty/competency/add', { cookie: adminCookie, body: { name: 'Световик' } })).response.status, 200);
+  assert.equal((await request('/api/faculty/competency/delete', { cookie: adminCookie, body: { name: 'Световик' } })).response.status, 200);
+  assert.equal((await storedState()).settings.facultyModule, undefined, 'legacy catalog must not initialize onboarding');
+  const catalogInit = await request('/api/mf/roles/initialize', { cookie: adminCookie, body: {}, idempotencyKey: 'failure-catalog-init' });
+  assert.equal(catalogInit.response.status, 200);
   assert.equal(stderr, '');
   await rename(databasePath, backupPath);
   await mkdir(databasePath);
   const failedSave = await createTask('ошибка-сохранения');
   assert.equal(failedSave.response.status, 503);
+  const failedRole = await request('/api/mf/roles', { cookie: adminCookie, body: { label: 'Не сохранённая роль' }, idempotencyKey: 'failure-catalog-role' });
+  assert.equal(failedRole.response.status, 503);
   await rmdir(databasePath);
   await rename(backupPath, databasePath);
   const stateAfterFailedSave = await request('/api/state', { cookie: adminCookie });
   assert.equal(stateAfterFailedSave.response.status, 200);
   assert.equal(stateAfterFailedSave.data.tasks.some((task) => task.title === 'Параллельная задача ошибка-сохранения'), false);
+  const catalogAfterFailedSave = await request('/api/mf/roles', { cookie: adminCookie });
+  assert.equal(catalogAfterFailedSave.data.roles.some(role => role.label === 'Не сохранённая роль'), false);
+  assert.equal((await storedState()).settings.idempotencyRecords.some(record => record.key === 'failure-catalog-role'), false);
 
   console.log('Concurrent mutation verification passed: parallel creates, durable idempotency, body conflicts, single broadcast delivery, stale versions, claims, and failed persistence.');
 } finally {

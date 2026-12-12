@@ -19,14 +19,20 @@ class TelegramWebhookController {
 	static final String SECRET_HEADER="X-Telegram-Bot-Api-Secret-Token";
 	private final TelegramInbox inbox;
 	private final boolean enabled;
+	private final boolean kafkaMode;
+	private final TelegramKafkaPublisher publisher;
+	private final TelegramWebhookReplica replica;
 	private final String botId;
 	private final byte[] secret;
-	TelegramWebhookController(TelegramInbox inbox,
+	TelegramWebhookController(TelegramInbox inbox, TelegramKafkaPublisher publisher, TelegramWebhookReplica replica,
 			@Value("${megabot.telegram.incoming-mode:disabled}") String mode,
 			@Value("${megabot.telegram.bot-id:}") String botId,
 			@Value("${megabot.telegram.webhook-secret:}") String secret) {
-		if(!mode.equals("disabled") && !mode.equals("webhook")) throw new IllegalStateException("Unsupported Telegram incoming mode");
-		this.enabled=mode.equals("webhook");
+		this.kafkaMode = mode.equals("kafka-slot");
+		if(!mode.equals("disabled") && !mode.equals("webhook") && !kafkaMode) throw new IllegalStateException("Unsupported Telegram incoming mode");
+		this.enabled=mode.equals("webhook") || kafkaMode;
+		this.publisher=publisher;
+		this.replica=replica;
 		if(enabled && (!botId.matches("[1-9][0-9]{0,19}") || !secret.matches("[A-Za-z0-9_-]{32,256}")))
 			throw new IllegalStateException("Webhook requires configured bot ID and strong secret");
 		this.inbox=inbox;this.botId=botId;this.secret=secret.getBytes(StandardCharsets.US_ASCII);
@@ -43,7 +49,13 @@ class TelegramWebhookController {
 		try {
 			var payload=request.getInputStream().readNBytes(TelegramInbox.MAX_UPDATE_BYTES+1);
 			if(payload.length>TelegramInbox.MAX_UPDATE_BYTES) throw tooLarge();
-			inbox.accept(botId,payload); // Spring proxy commits before ack, including duplicates.
+			if (kafkaMode) {
+				var updateId = publisher.publish(botId, payload);
+				if (updateId != null) replica.require(botId, updateId);
+			} else {
+				inbox.accept(botId,payload);
+				replica.require(botId, payload);
+			}
 			return ResponseEntity.ok().header("Cache-Control","no-store").build();
 		} catch(IOException | DataAccessException | TransactionException unavailable) {
 			throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"telegram_webhook_unavailable","Приём Telegram updates временно недоступен");

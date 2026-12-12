@@ -36,7 +36,8 @@ export class BroadcastHttpError extends Error {
 }
 
 // Persist the original version too: after a lost reply, replay the same command, not a new one.
-export async function broadcastAction(storage: Storage, userId: string, path: string, body: { expectedVersion: number; acknowledgeDuplicateRisk?: true; scheduledAt?: string }) {
+export async function broadcastAction(storage: Storage, userId: string, path: string, body: { expectedVersion: number; acknowledgeDuplicateRisk?: true; scheduledAt?: string }, isCurrent: () => boolean = () => true) {
+  if (!isCurrent()) throw new DOMException('Session changed', 'AbortError');
   let intent = readFormDraft<{ body: typeof body; key: string }>(storage, userId, 'broadcast-action', path)?.payload;
   if (intent && intent.body.scheduledAt !== body.scheduledAt) throw new Error('Предыдущий перенос ещё не подтверждён. Проверь историю и повтори исходное время; новый перенос не отправлен.');
   if (!intent) {
@@ -47,11 +48,12 @@ export async function broadcastAction(storage: Storage, userId: string, path: st
   }
   try {
     const result = await broadcastJson(path, { ...intent, action: true });
+    if (!isCurrent()) return result;
     if (typeof result.id !== 'string' || !Number.isSafeInteger(result.version)) throw new Error('Сервер не подтвердил действие. Повтори его; ключ безопасного повтора сохранён.');
     removeFormDraft(storage, userId, 'broadcast-action', path);
     return result;
   } catch (error) {
-    if (error instanceof BroadcastHttpError && [400, 409, 422, 429].includes(error.status)) removeFormDraft(storage, userId, 'broadcast-action', path);
+    if (isCurrent() && error instanceof BroadcastHttpError && [400, 409, 422, 429].includes(error.status)) removeFormDraft(storage, userId, 'broadcast-action', path);
     throw error;
   }
 }

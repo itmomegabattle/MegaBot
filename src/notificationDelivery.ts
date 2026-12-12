@@ -18,6 +18,7 @@ export function createNotificationDelivery(input: {
   recipientId?: string;
   chatId: string | number;
   text: string;
+  richHtml?: string;
   replyMarkup?: Record<string, unknown>;
   messageThreadId?: number;
   disableNotification?: boolean;
@@ -35,6 +36,7 @@ export function createNotificationDelivery(input: {
     recipientId: input.recipientId,
     chatId: String(input.chatId),
     text: input.text,
+    richHtml: input.richHtml,
     replyMarkup: input.replyMarkup,
     messageThreadId: input.messageThreadId,
     disableNotification: Boolean(input.disableNotification),

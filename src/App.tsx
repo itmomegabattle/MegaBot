@@ -2,16 +2,49 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { LockKey, PlugsConnected, TelegramLogo, WarningCircle, WifiSlash } from '@phosphor-icons/react';
 import { SimulationState } from './types';
 import MiniApp from './components/MiniApp';
+import FacultyApp from './components/FacultyApp';
+import FacultyRegistrationStatus from './components/FacultyRegistrationStatus';
 import BootGate from './components/BootGate';
 import { meetingKindText } from './meetingKind';
 import { removeUserFormDrafts } from './formDrafts';
 import { idempotentPost } from './idempotentRequest';
+import { backendJson, backendPath, javaAvailabilityWeek, javaLocalDate, resolveJavaMeetingMutation, usesJavaBackend } from './api/backend';
 
 type ToastType = 'info' | 'success' | 'warning';
-type BootStatus = 'loading' | 'ready' | 'telegram-required' | 'unauthorized' | 'forbidden' | 'external-only' | 'offline' | 'unavailable';
+type BootStatus = 'loading' | 'ready' | 'faculty' | 'onboarding' | 'logging-out' | 'logout-error' | 'logged-out' | 'telegram-required' | 'unauthorized' | 'forbidden' | 'external-only' | 'offline' | 'unavailable';
 type BootState = { status: BootStatus; message?: string };
 
 class RequestTimeoutError extends Error {}
+
+let telegramScriptPromise: Promise<void> | undefined;
+function loadTelegramWebApp() {
+  if ((window as any).Telegram?.WebApp || ['localhost', '127.0.0.1'].includes(window.location.hostname)) return Promise.resolve();
+  if (!telegramScriptPromise) {
+    telegramScriptPromise = new Promise<void>((resolve, reject) => {
+      const script = document.createElement('script');
+      const finish = (error?: Error) => {
+        window.clearTimeout(timeout);
+        script.onload = script.onerror = null;
+        script.remove();
+        if (error) reject(error); else resolve();
+      };
+      const timeout = window.setTimeout(() => finish(new Error('Telegram не загрузился. Проверь соединение или попробуй другую сеть, затем нажми «Повторить».')), 12_000);
+      script.src = 'https://telegram.org/js/telegram-web-app.js';
+      script.async = true;
+      script.onload = () => {
+        const webApp = (window as any).Telegram?.WebApp;
+        if (!webApp) return finish(new Error('Не удалось загрузить Telegram. Нажми «Повторить» или открой приложение заново из бота.'));
+        try {
+          if (!window.localStorage.getItem('megabattle-theme')) document.documentElement.classList.toggle('dark-theme', webApp.colorScheme === 'dark');
+        } catch { /* Optional theme preferences must not prevent Telegram login. */ }
+        finish();
+      };
+      script.onerror = () => finish(new Error('Не удалось подключиться к Telegram. Проверь соединение или попробуй другую сеть, затем нажми «Повторить».'));
+      document.head.appendChild(script);
+    }).catch(error => { telegramScriptPromise = undefined; throw error; });
+  }
+  return telegramScriptPromise;
+}
 
 async function requestJson(url: string, init: RequestInit = {}, externalSignal?: AbortSignal) {
   const controller = new AbortController();
@@ -23,10 +56,10 @@ async function requestJson(url: string, init: RequestInit = {}, externalSignal?:
     controller.abort();
   }, 12_000);
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal });
+    const response = await fetch(backendPath(url), { ...init, signal: controller.signal });
     const contentType = response.headers.get('content-type') || '';
     const data = contentType.includes('application/json') ? await response.json() : {};
-    return { response, data };
+    return { response, data: backendJson(url, response, data) };
   } catch (error) {
     if (timedOut) throw new RequestTimeoutError('Request timed out');
     throw error;
@@ -49,24 +82,38 @@ export default function App() {
   const [currentUserId, setCurrentUserId] = useState('');
   const currentUserIdRef = useRef('');
   const bootController = useRef<AbortController | null>(null);
+  const bootEpoch = useRef(0);
+  const coreScopeRef = useRef(false);
 
   useEffect(() => { currentUserIdRef.current = currentUserId; }, [currentUserId]);
 
   const fetchState = useCallback(async (options: { signal?: AbortSignal; initial?: boolean; hadTelegramInitData?: boolean } = {}) => {
+    const epoch = bootEpoch.current;
+    if (!coreScopeRef.current) return false;
     try {
       const { response, data } = await requestJson('/api/state', { cache: 'no-store' }, options.signal);
+      if (epoch !== bootEpoch.current || options.signal?.aborted) return false;
       if (!response.ok) {
-        if (response.status === 401 && currentUserIdRef.current) removeUserFormDrafts(window.sessionStorage, currentUserIdRef.current);
+        if (response.status === 401 || response.status === 403) {
+          // Invalidate concurrent readers before clearing private data, including background refreshes.
+          bootEpoch.current++;
+          coreScopeRef.current = false;
+          bootController.current?.abort();
+          // Browser storage can be unavailable in a WebView; hiding private data must still complete.
+          try {
+            if (currentUserIdRef.current) removeUserFormDrafts(window.sessionStorage, currentUserIdRef.current);
+          } catch { /* Draft cleanup is best effort when the browser denies storage access. */ }
+          currentUserIdRef.current = '';
+          setCurrentUserId('');
+          setState(null);
+          setNotifications([]);
+          setBoot(response.status === 401
+            ? { status: 'unauthorized', message: 'Сессия закончилась или была отозвана. Открой Mini App заново кнопкой в боте.' }
+            : { status: 'forbidden', message: 'У этого аккаунта больше нет доступа к рабочему пространству команды.' });
+          return false;
+        }
         if (options.initial) {
-          if (response.status === 401) {
-            setBoot(options.hadTelegramInitData
-              ? { status: 'unauthorized', message: 'Сессия закончилась или была отозвана. Открой Mini App заново кнопкой в боте.' }
-              : { status: 'telegram-required', message: 'Mini App проверяет аккаунт через Telegram. Открой приложение кнопкой в чате с ботом.' });
-          } else if (response.status === 403) {
-            setBoot({ status: 'forbidden', message: data.error || 'У этого аккаунта нет доступа к рабочему пространству команды.' });
-          } else {
-            setBoot({ status: 'unavailable', message: data.error || 'Сервер временно не может загрузить данные. Попробуй ещё раз.' });
-          }
+          setBoot({ status: 'unavailable', message: data.error || 'Сервер временно не может загрузить данные. Попробуй ещё раз.' });
         }
         return false;
       }
@@ -79,7 +126,7 @@ export default function App() {
       if (options.initial) setBoot({ status: 'ready' });
       return true;
     } catch (err: any) {
-      if (options.signal?.aborted) return false;
+      if (epoch !== bootEpoch.current || options.signal?.aborted) return false;
       console.error('Error fetching app state:', err);
       if (options.initial) {
         setBoot(err instanceof RequestTimeoutError
@@ -91,31 +138,59 @@ export default function App() {
   }, []);
 
   const runBoot = useCallback(async () => {
+    const epoch = ++bootEpoch.current;
+    coreScopeRef.current = false;
     bootController.current?.abort();
     const controller = new AbortController();
     bootController.current = controller;
     setBoot({ status: 'loading' });
     setState(null);
+    setNotifications([]);
+    try {
+      await loadTelegramWebApp();
+    } catch (error) {
+      if (!controller.signal.aborted && epoch === bootEpoch.current) {
+        setBoot({ status: 'unavailable', message: error instanceof Error ? error.message : 'Не удалось загрузить Telegram. Повтори попытку.' });
+      }
+      return;
+    }
+    if (controller.signal.aborted || epoch !== bootEpoch.current) return;
     const tg = (window as any).Telegram?.WebApp;
 
     if (tg?.initData) {
       tg.ready();
       tg.expand();
       try {
+        if (!tg.isFullscreen && tg.isVersionAtLeast?.('8.0')) tg.requestFullscreen?.();
+      } catch {
+        // A client can decline fullscreen. Keep the expanded view and continue login.
+      }
+      try {
         const { response, data } = await requestJson('/api/user/get-or-create', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ initData: tg.initData }),
+          body: JSON.stringify({ initData: tg.initData, ...(new URLSearchParams(window.location.search).get('registration') === 'faculty' ? { intent: 'faculty-registration' } : {}) }),
         }, controller.signal);
-        if (controller.signal.aborted) return;
-        if (response.ok && data.success && data.user) {
+        if (controller.signal.aborted || epoch !== bootEpoch.current) return;
+        if (response.ok && data.scope === 'faculty' && typeof data.user?.id === 'string'
+          && ['faculty_helper', 'faculty_responsible'].includes(data.user.role)) {
           if (currentUserIdRef.current && currentUserIdRef.current !== data.user.id) removeUserFormDrafts(window.sessionStorage, currentUserIdRef.current);
-          setCurrentUserId(data.user.id);
-          await fetchState({ signal: controller.signal, initial: true, hadTelegramInitData: true });
+          currentUserIdRef.current = data.user.id; setCurrentUserId(data.user.id); setBoot({ status: 'faculty' }); return;
+        }
+        if (data.scope === 'faculty' || data.scope === 'onboarding' || data.externalOnly) {
+          if (currentUserIdRef.current) removeUserFormDrafts(window.sessionStorage, currentUserIdRef.current);
+          currentUserIdRef.current = '';
+          setCurrentUserId('');
+          setBoot({ status: response.ok && data.scope === 'onboarding' ? 'onboarding' : 'external-only', message: data.error || 'Продолжи работу с факультетскими задачами и регистрацией в чате с ботом.' });
           return;
         }
-        if (data.externalOnly) {
-          setBoot({ status: 'external-only', message: data.error || 'Эта роль работает с назначенными задачами прямо в чате с ботом.' });
+        if (response.ok && data.success && data.scope === 'core' && data.user
+          && ['admin', 'organizer'].includes(data.user.role)) {
+          if (currentUserIdRef.current && currentUserIdRef.current !== data.user.id) removeUserFormDrafts(window.sessionStorage, currentUserIdRef.current);
+          setCurrentUserId(data.user.id);
+          currentUserIdRef.current = data.user.id;
+          coreScopeRef.current = true;
+          await fetchState({ signal: controller.signal, initial: true, hadTelegramInitData: true });
           return;
         }
         if (response.status === 401) {
@@ -126,7 +201,7 @@ export default function App() {
           setBoot({ status: 'unavailable', message: data.error || 'Сервис временно недоступен. Попробуй ещё раз.' });
         }
       } catch (error) {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || epoch !== bootEpoch.current) return;
         console.error('Error authenticating Telegram user:', error);
         setBoot(error instanceof RequestTimeoutError
           ? { status: 'unavailable', message: 'Telegram-вход занимает слишком много времени. Попробуй ещё раз.' }
@@ -135,12 +210,39 @@ export default function App() {
       return;
     }
 
+    if (!usesJavaBackend && ['localhost', '127.0.0.1'].includes(window.location.hostname)) coreScopeRef.current = true;
+    else {
+      try {
+        const { response, data } = await requestJson('/api/auth/me', { cache: 'no-store' }, controller.signal);
+        if (controller.signal.aborted || epoch !== bootEpoch.current) return;
+        if (response.ok && data.scope === 'faculty' && typeof data.user?.id === 'string'
+          && ['faculty_helper', 'faculty_responsible'].includes(data.user.role)) {
+          if (currentUserIdRef.current && currentUserIdRef.current !== data.user.id) removeUserFormDrafts(window.sessionStorage, currentUserIdRef.current);
+          currentUserIdRef.current = data.user.id; setCurrentUserId(data.user.id); setBoot({ status: 'faculty' }); return;
+        }
+        if (response.ok && data.scope === 'core' && ['admin', 'organizer'].includes(data.user?.role)) {
+          coreScopeRef.current = true;
+          currentUserIdRef.current = data.user.id;
+          setCurrentUserId(data.user.id);
+        } else {
+          if (currentUserIdRef.current) removeUserFormDrafts(window.sessionStorage, currentUserIdRef.current);
+          currentUserIdRef.current = ''; setCurrentUserId('');
+          setBoot({ status: response.ok && data.scope === 'onboarding' ? 'onboarding' : response.ok && data.scope === 'faculty' ? 'external-only' : response.status === 401 ? 'telegram-required' : 'forbidden',
+            message: data.error || 'Подтверди доступ через Telegram.' });
+          return;
+        }
+      } catch {
+        if (controller.signal.aborted || epoch !== bootEpoch.current) return;
+        setBoot({ status: 'offline', message: 'Не удалось подтвердить доступ. Проверь соединение и повтори попытку.' });
+        return;
+      }
+    }
     await fetchState({ signal: controller.signal, initial: true, hadTelegramInitData: false });
   }, [fetchState]);
 
   useEffect(() => {
     void runBoot();
-    return () => bootController.current?.abort();
+    return () => { bootEpoch.current++; coreScopeRef.current = false; bootController.current?.abort(); };
   }, [runBoot]);
 
   useEffect(() => {
@@ -159,7 +261,13 @@ export default function App() {
     };
   }, [boot.status, fetchState]);
 
+  const renderedCoreEpoch = bootEpoch.current;
+  const isCurrentCore = () => coreScopeRef.current && bootEpoch.current === renderedCoreEpoch
+    && currentUserIdRef.current === currentUserId;
+  const refreshCoreState = () => isCurrentCore() ? fetchState() : Promise.resolve(false);
+
   const triggerToast = (text: string, type: ToastType = 'info') => {
+    if (!isCurrentCore()) return;
     const id = Date.now().toString();
     setNotifications((prev) => [...prev, { id, text, type }]);
     setTimeout(() => {
@@ -168,18 +276,21 @@ export default function App() {
   };
 
   const handleSaveAvailability = async (weekStart: string, days: Record<number, number[]>, hardUnavailableDays: number[], out: boolean, expectedVersion: number): Promise<boolean> => {
-    if (!state || !currentUserId) return false;
+    if (!isCurrentCore() || !state || !currentUserId) return false;
 
     try {
-      const res = await fetch('/api/availability', {
-        method: 'POST',
+      const { response: res, data } = await requestJson(usesJavaBackend
+        ? `/api/v1/availability/weeks/${encodeURIComponent(weekStart)}` : '/api/availability', {
+        method: usesJavaBackend ? 'PUT' : 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: currentUserId, weekStart, days, hardUnavailableDays, out, expectedVersion }),
+        body: JSON.stringify(usesJavaBackend
+          ? javaAvailabilityWeek(weekStart, days, hardUnavailableDays, out, expectedVersion, state.settings.availabilityActiveDays ?? [0, 1, 2, 3, 4])
+          : { userId: currentUserId, weekStart, days, hardUnavailableDays, out, expectedVersion }),
       });
-      const data = await res.json();
-      if (res.ok && data.success) {
+      if (!isCurrentCore()) return false;
+      if (res.ok && (usesJavaBackend || data.success)) {
         await fetchState();
-        return true;
+        return isCurrentCore();
       }
       triggerToast(data.error || 'Не удалось сохранить слоты.', 'warning');
       if (res.status === 409) await fetchState();
@@ -190,29 +301,43 @@ export default function App() {
   };
 
   const handleScheduleMeeting = async (meetingData: any): Promise<boolean> => {
+    if (!isCurrentCore()) return false;
     try {
-      const res = await idempotentPost('/api/meeting', meetingData);
-      const data = await res.json();
-      if (data.success) {
+      const body = usesJavaBackend ? await resolveJavaMeetingMutation(meetingData) : meetingData;
+      if (!isCurrentCore()) return false;
+      const path = usesJavaBackend ? '/api/v1/meetings' : '/api/meeting';
+      const res = await idempotentPost(path, body, isCurrentCore);
+      const data = backendJson(path, res, await res.json());
+      if (!isCurrentCore()) return false;
+      if (usesJavaBackend ? res.ok : data.success) {
         await fetchState();
         triggerToast(`${meetingKindText(meetingData.kind).label} "${meetingData.title}" ${meetingData.kind === 'setup' || meetingData.kind === 'vibe' ? 'запланирован' : 'запланировано'}`, 'success');
-        return true;
+        return isCurrentCore();
       }
       triggerToast(data.error || `Не удалось назначить ${meetingKindText(meetingData.kind).accusative}`, 'warning');
     } catch (err) {
       console.error(err);
+      if (usesJavaBackend && isCurrentCore()) triggerToast(err instanceof Error ? err.message : 'Не удалось назначить встречу.', 'warning');
     }
     return false;
   };
 
   const handleCreateTask = async (taskData: any): Promise<boolean> => {
+    if (!isCurrentCore()) return false;
     try {
-      const res = await idempotentPost('/api/task/create', taskData);
-      const data = await res.json();
+      const path = '/api/task/create';
+      const deadline = usesJavaBackend ? javaLocalDate(taskData.deadline) : null;
+      if (usesJavaBackend && !deadline) {
+        triggerToast('Выбери дедлайн задачи.', 'warning');
+        return false;
+      }
+      const res = await idempotentPost(path, usesJavaBackend ? { ...taskData, deadline } : taskData, isCurrentCore);
+      const data = backendJson(path, res, await res.json());
+      if (!isCurrentCore()) return false;
       if (data.success) {
         await fetchState();
         triggerToast('Задача создана', 'success');
-        return true;
+        return isCurrentCore();
       }
       triggerToast(data.error || 'Не удалось создать задачу', 'warning');
     } catch (err) {
@@ -223,7 +348,7 @@ export default function App() {
   };
 
   const handleReleaseTask = async (taskId: string) => {
-    if (!currentUserId) return;
+    if (!isCurrentCore() || !currentUserId) return;
     try {
       const res = await fetch('/api/task/release', {
         method: 'POST',
@@ -231,6 +356,7 @@ export default function App() {
         body: JSON.stringify({ taskId, userId: currentUserId }),
       });
       const data = await res.json();
+      if (!isCurrentCore()) return;
       if (data.success) {
         await fetchState();
         triggerToast(data.alreadyReleased
@@ -247,9 +373,9 @@ export default function App() {
   };
 
   const handleClaimTask = async (taskId: string): Promise<boolean> => {
-    if (!currentUserId) return false;
+    if (!isCurrentCore() || !currentUserId) return false;
 
-    setState((current) => current ? {
+    setState((current) => isCurrentCore() && current ? {
       ...current,
       tasks: current.tasks.map((task) => task.id === taskId
         ? { ...task, assignedTo: [currentUserId], status: 'assigned' as const }
@@ -263,6 +389,7 @@ export default function App() {
         body: JSON.stringify({ taskId, userId: currentUserId }),
       });
       const data = await res.json();
+      if (!isCurrentCore()) return false;
       if (data.success) {
         triggerToast('Вы взяли задачу в работу', 'success');
         void fetchState();
@@ -272,6 +399,7 @@ export default function App() {
         triggerToast(data.error || 'Задача уже занята', 'warning');
       }
     } catch (err) {
+      if (!isCurrentCore()) return false;
       console.error(err);
       await fetchState();
       triggerToast('Не удалось взять задачу — проверьте соединение', 'warning');
@@ -280,21 +408,23 @@ export default function App() {
   };
 
   const handleRenameAvailabilityWeek = async (weekIndex: number, weekStart: string, name: string, description: string): Promise<boolean> => {
-    if (!currentUserId) return false;
+    if (!isCurrentCore() || !currentUserId) return false;
     try {
-      const res = await fetch('/api/availability/week-name', {
-        method: 'POST',
+      const { response: res, data } = await requestJson(usesJavaBackend
+        ? `/api/v1/availability/weeks/${encodeURIComponent(weekStart)}/metadata` : '/api/availability/week-name', {
+        method: usesJavaBackend ? 'PATCH' : 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ requesterId: currentUserId, weekIndex, weekStart, name, description }),
+        body: JSON.stringify(usesJavaBackend ? { title: name, description }
+          : { requesterId: currentUserId, weekIndex, weekStart, name, description }),
       });
-      const data = await res.json();
+      if (!isCurrentCore()) return false;
       if (!res.ok) {
         triggerToast(data.error || 'Не удалось сохранить неделю', 'warning');
         return false;
       }
       await fetchState();
       triggerToast('Название и описание недели сохранены', 'success');
-      return true;
+      return isCurrentCore();
     } catch (error) {
       console.error(error);
       triggerToast('Не удалось сохранить неделю — проверьте соединение', 'warning');
@@ -303,6 +433,7 @@ export default function App() {
   };
 
   const handleCompleteTask = async (taskId: string, timeSpentMinutes?: number, completionComment?: string): Promise<boolean> => {
+    if (!isCurrentCore()) return false;
     try {
       const res = await fetch('/api/task/status', {
         method: 'POST',
@@ -317,10 +448,11 @@ export default function App() {
         }),
       });
       const data = await res.json();
+      if (!isCurrentCore()) return false;
       if (data.success) {
         await fetchState();
         triggerToast('Задача выполнена', 'success');
-        return true;
+        return isCurrentCore();
       }
       triggerToast(data.error || 'Не удалось завершить задачу', 'warning');
     } catch (err) {
@@ -330,11 +462,35 @@ export default function App() {
     return false;
   };
 
+  async function logout() {
+    const epoch = ++bootEpoch.current;
+    coreScopeRef.current = false;
+    bootController.current?.abort();
+    const controller = new AbortController();
+    bootController.current = controller;
+    if (currentUserIdRef.current) removeUserFormDrafts(window.sessionStorage, currentUserIdRef.current);
+    currentUserIdRef.current = '';
+    setCurrentUserId(''); setState(null); setNotifications([]);
+    setBoot({ status: 'logging-out' });
+    try {
+      const { response, data } = await requestJson('/api/auth/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }, controller.signal);
+      if (epoch !== bootEpoch.current || controller.signal.aborted) return;
+      setBoot({ status: response.status === 401 || (response.ok && data.success === true) ? 'logged-out' : 'logout-error' });
+    } catch {
+      if (epoch === bootEpoch.current && !controller.signal.aborted) setBoot({ status: 'logout-error' });
+    }
+  }
+  if (boot.status === 'faculty') return <FacultyApp actorId={currentUserId} onReauthenticate={() => void runBoot()} onLogout={() => void logout()} />;
+  if (boot.status === 'onboarding') return <FacultyRegistrationStatus onReauthenticate={() => void runBoot()} onLogout={() => void logout()} />;
+  if (boot.status === 'logging-out' || boot.status === 'logout-error' || boot.status === 'logged-out') return <BootGate
+    title={boot.status === 'logged-out' ? 'Вы вышли из аккаунта' : boot.status === 'logout-error' ? 'Не удалось подтвердить выход' : 'Выходим из аккаунта…'}
+    message={boot.status === 'logged-out' ? 'Для нового входа открой приложение заново из бота.' : boot.status === 'logout-error' ? 'Данные скрыты. Проверь соединение и повтори выход, чтобы завершить сессию на сервере.' : 'Завершаем сессию. Данные аккаунта уже скрыты.'}
+    icon={LockKey} onRetry={boot.status === 'logout-error' ? () => void logout() : undefined} showClose={boot.status === 'logged-out'} />;
   if (boot.status === 'loading') {
     return (
       <main className="mega-gate min-h-[100dvh] flex flex-col justify-center items-center gap-4" aria-live="polite">
         <img src="/brand/megabattle-logo.svg" alt="ITMO MegaBattle" className="mega-gate-logo" />
-        <div className="w-11 h-11 border-4 border-blue-500/20 border-t-blue-500 rounded-full animate-spin" role="status" aria-label="Загрузка" />
+        <div className="mega-loading-spinner w-11 h-11 border-4 border-blue-500/20 border-t-blue-500 rounded-full animate-spin" role="status" aria-label="Загрузка" />
         <p className="text-sm font-semibold">Проверяем доступ и загружаем данные…</p>
       </main>
     );
@@ -434,7 +590,8 @@ export default function App() {
       </div>
 
       <div className="flex min-h-[100dvh] flex-1 flex-col">
-        <MiniApp
+        <React.Fragment key={`${renderedCoreEpoch}:${currentUser.id}:${currentUser.role}`}><MiniApp
+          isSessionCurrent={isCurrentCore}
           state={state}
           currentUser={currentUser}
           activeTab={activeMiniAppTab}
@@ -445,9 +602,9 @@ export default function App() {
           onClaimTask={handleClaimTask}
           onCompleteTask={handleCompleteTask}
           onReleaseTask={handleReleaseTask}
-          onRefreshState={fetchState}
+          onRefreshState={refreshCoreState}
           onRenameAvailabilityWeek={handleRenameAvailabilityWeek}
-        />
+        /></React.Fragment>
       </div>
     </div>
   );
