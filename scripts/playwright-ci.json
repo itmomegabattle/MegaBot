@@ -1,6 +1,9 @@
 {
   "browser": {
     "browserName": "chromium",
+    "contextOptions": {
+      "reducedMotion": "reduce"
+    },
     "launchOptions": {
       "channel": "chrome",
       "headless": true,
