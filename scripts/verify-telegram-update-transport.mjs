@@ -167,7 +167,8 @@ try {
   assert.equal(setWebhookCall.body.url, 'https://example.com/api/telegram-webhook');
   assert.equal(setWebhookCall.body.secret_token, webhookSecret);
   assert.deepEqual(setWebhookCall.body.allowed_updates, ['message', 'callback_query', 'chat_member', 'my_chat_member', 'widget_query']);
-  assert.equal(serverErrors, '');
+  const sqliteWarning = /^\(node:\d+\) ExperimentalWarning: SQLite is an experimental feature and might change at any time\r?\n\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)\r?\n/m;
+  assert.equal(serverErrors.replace(sqliteWarning, ''), '');
   const closed = new Promise(resolve => appProcess.once('close', resolve));
   appProcess.kill();
   await closed;
