@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { withoutSqliteWarning } from './sqlite-test-stderr.mjs';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -110,9 +111,11 @@ async function startApp() {
 }
 
 async function stopApp(app) {
-  if (!app.child.killed) app.child.kill();
-  await once(app.child, 'exit');
-  assert.equal(app.stderr(), '');
+  if (app.child.exitCode !== null || app.child.signalCode !== null) return;
+  const closed = once(app.child, 'close');
+  app.child.kill();
+  await closed;
+  assert.equal(withoutSqliteWarning(app.stderr()), '');
 }
 
 let app;

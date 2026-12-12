@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { withoutSqliteWarning } from './sqlite-test-stderr.mjs';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
@@ -167,8 +168,7 @@ try {
   assert.equal(setWebhookCall.body.url, 'https://example.com/api/telegram-webhook');
   assert.equal(setWebhookCall.body.secret_token, webhookSecret);
   assert.deepEqual(setWebhookCall.body.allowed_updates, ['message', 'callback_query', 'chat_member', 'my_chat_member', 'widget_query']);
-  const sqliteWarning = /^\(node:\d+\) ExperimentalWarning: SQLite is an experimental feature and might change at any time\r?\n\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)\r?\n/m;
-  assert.equal(serverErrors.replace(sqliteWarning, ''), '');
+  assert.equal(withoutSqliteWarning(serverErrors), '');
   const closed = new Promise(resolve => appProcess.once('close', resolve));
   appProcess.kill();
   await closed;

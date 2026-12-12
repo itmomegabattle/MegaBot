@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { withoutSqliteWarning } from './sqlite-test-stderr.mjs';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -246,8 +247,7 @@ try {
   assert.equal(invalidResponse.response.status, 400);
   assert.ok(telegramCalls.some((call) => call.path.endsWith('/sendMessage') && String(call.body.chat_id) === '100'));
   assert.ok(telegramCalls.some((call) => call.path.endsWith('/sendMessage') && String(call.body.chat_id) === '-8001'));
-  const sqliteWarning = /^\(node:\d+\) ExperimentalWarning: SQLite is an experimental feature and might change at any time\r?\n\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)\r?\n/m;
-  assert.match(serverErrors.replace(sqliteWarning, ''), /Telegram inbox update 8001 failed|^$/);
+  assert.match(withoutSqliteWarning(serverErrors), /Telegram inbox update 8001 failed|^$/);
 
   // Exercise the actual ingress/commit/outbox path with an unbound private sender.
   let facultySequence = 9000;
@@ -355,7 +355,7 @@ try {
   await scopeText('Подтвердить');
   assert.equal((await readDatabase()).tasks.find(task => task.id === 'scope_task').status, 'waiting');
   assert.doesNotMatch(lastScopeReply(), /OWN SCOPED TASK/);
-  assert.equal(serverErrors.replace(sqliteWarning, ''), '');
+  assert.equal(withoutSqliteWarning(serverErrors), '');
   await stopApp();
   const stoppedState = JSON.parse(await readFile(databasePath, 'utf8'));
   assert.equal(stoppedState.settings.telegramInbox.find(item => item.updateId === 8001).status, 'completed');

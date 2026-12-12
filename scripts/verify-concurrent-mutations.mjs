@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { withoutSqliteWarning } from './sqlite-test-stderr.mjs';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -277,7 +278,7 @@ try {
   assert.equal((await storedState()).settings.facultyModule, undefined, 'legacy catalog must not initialize onboarding');
   const catalogInit = await request('/api/mf/roles/initialize', { cookie: adminCookie, body: {}, idempotencyKey: 'failure-catalog-init' });
   assert.equal(catalogInit.response.status, 200);
-  assert.equal(stderr, '');
+  assert.equal(withoutSqliteWarning(stderr), '');
   await rename(databasePath, backupPath);
   await mkdir(databasePath);
   const failedSave = await createTask('ошибка-сохранения');
@@ -301,5 +302,5 @@ try {
   if (path.resolve(tempRoot).startsWith(path.resolve(os.tmpdir()))) {
     await rm(tempRoot, { recursive: true, force: true });
   }
-  if (stderr) assert.match(stderr, /^Error writing database file: Error: (?:EPERM|EACCES|EISDIR)/);
+  if (withoutSqliteWarning(stderr)) assert.match(withoutSqliteWarning(stderr), /^Error writing database file: Error: (?:EPERM|EACCES|EISDIR)/);
 }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { withoutSqliteWarning } from './sqlite-test-stderr.mjs';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -1354,7 +1355,7 @@ try {
     assert.fail('Decision outbox did not reach expected sent count');
   }
   await waitDecisionDeliveries(2);
-  assert.equal(stderr, draftFaultAttempted ? '{"event":"synthetic_decision_write_rejected"}\n{"event":"synthetic_bot_draft_commit_rejected"}\n' : '');
+  assert.equal(withoutSqliteWarning(stderr), draftFaultAttempted ? '{"event":"synthetic_decision_write_rejected"}\n{"event":"synthetic_bot_draft_commit_rejected"}\n' : '');
   decisionFaultAttempted = true;
   const failedDecision = await request('/api/mf/registrations/fa_queue_2/decision', adminCookie,
     { decision: 'approve', expectedVersion: 5 }, { key: 'decision-failed-write' });
@@ -1990,7 +1991,7 @@ try {
   if (path.resolve(tempRoot).startsWith(path.resolve(os.tmpdir()))) {
     await rm(tempRoot, { recursive: true, force: true });
   }
-  const unexpected = stderr.split('\n').filter(line => {
+  const unexpected = withoutSqliteWarning(stderr).split('\n').filter(line => {
     if (!line.trim()) return false;
     try {
       const event = JSON.parse(line);

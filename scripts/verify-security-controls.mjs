@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { withoutSqliteWarning } from './sqlite-test-stderr.mjs';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -245,5 +246,5 @@ try {
   if (path.resolve(tempRoot).startsWith(path.resolve(os.tmpdir()))) {
     await rm(tempRoot, { recursive: true, force: true });
   }
-  assert.equal(stderr, '');
+  assert.equal(withoutSqliteWarning(stderr), '');
 }
