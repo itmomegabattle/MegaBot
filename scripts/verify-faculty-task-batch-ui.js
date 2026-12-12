@@ -97,6 +97,8 @@ async page => {
     Object.defineProperty(window, 'sessionStorage', { configurable: true, get() { throw new DOMException('Blocked', 'SecurityError'); } });
     window.mountBatchOnly();
   });
+  await page.getByLabel('Actor').waitFor({ state: 'detached' });
+  await recipientB.waitFor();
   await fill('PRIVATE STORAGE BLOCKED'); await preview().click(); await form.getByText('Будут назначены: 2').waitFor();
   deny = true; await create().click(); await form.getByRole('alert').filter({ hasText: 'Доступ изменился' }).waitFor();
   if (await form.getByText('Будут назначены: 2').count() || await form.getByRole('textbox').count() || await form.getByText(/Участник А/).count()) throw new Error('Blocked storage prevented denied-access privacy cleanup');
