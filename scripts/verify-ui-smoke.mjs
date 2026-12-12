@@ -33,7 +33,7 @@ try {
   }
   assert.ok(ready, `Preview unavailable: ${previewLog}`);
   if (!selected.length || selected.includes('miniapp-mutation-epoch')) {
-    execFileSync(process.execPath, ['node_modules/esbuild/bin/esbuild', 'scripts/fixtures/miniapp-mutation-epoch.tsx', '--bundle', '--platform=browser', '--format=iife', '--define:process.env.NODE_ENV="production"', '--outfile=output/playwright/miniapp-epoch.js'], { stdio: 'pipe' });
+    await build({ entryPoints: ['scripts/fixtures/miniapp-mutation-epoch.tsx'], bundle: true, platform: 'browser', format: 'iife', define: { 'process.env.NODE_ENV': '"production"' }, outfile: 'output/playwright/miniapp-epoch.js' });
   }
   if (!selected.length || selected.includes('core-mutation-epoch')) {
     await build({ entryPoints: ['scripts/fixtures/core-mutation-epoch.tsx'], bundle: true, platform: 'browser', format: 'iife', define: { 'process.env.NODE_ENV': '"production"' }, outfile: 'output/playwright/core-epoch.js',
@@ -43,14 +43,14 @@ try {
     });
   }
   if (!selected.length || selected.includes('faculty-queue-epoch')) {
-    execFileSync(process.execPath, ['node_modules/esbuild/bin/esbuild', 'scripts/fixtures/faculty-queue-epoch.tsx', '--bundle', '--platform=browser', '--format=iife', '--define:process.env.NODE_ENV="production"', '--outfile=output/playwright/queue-epoch.js'], { stdio: 'pipe' });
+    await build({ entryPoints: ['scripts/fixtures/faculty-queue-epoch.tsx'], bundle: true, platform: 'browser', format: 'iife', define: { 'process.env.NODE_ENV': '"production"' }, outfile: 'output/playwright/queue-epoch.js' });
   }
   // Dedicated synthetic CI profile, also usable in a disposable root container.
   if (!selected.length || selected.includes('faculty-access-queue-epoch')) {
-    execFileSync(process.execPath, ['node_modules/esbuild/bin/esbuild', 'scripts/fixtures/faculty-access-queue-epoch.tsx', '--bundle', '--platform=browser', '--format=iife', '--define:process.env.NODE_ENV="production"', '--outfile=output/playwright/access-epoch.js'], { stdio: 'pipe' });
+    await build({ entryPoints: ['scripts/fixtures/faculty-access-queue-epoch.tsx'], bundle: true, platform: 'browser', format: 'iife', define: { 'process.env.NODE_ENV': '"production"' }, outfile: 'output/playwright/access-epoch.js' });
   }
   if (!selected.length || selected.includes('faculty-editor-epoch')) {
-    execFileSync(process.execPath, ['node_modules/esbuild/bin/esbuild', 'scripts/fixtures/faculty-editor-epoch.tsx', '--bundle', '--platform=browser', '--format=iife', '--define:process.env.NODE_ENV="production"', '--outfile=output/playwright/editor-epoch.js'], { stdio: 'pipe' });
+    await build({ entryPoints: ['scripts/fixtures/faculty-editor-epoch.tsx'], bundle: true, platform: 'browser', format: 'iife', define: { 'process.env.NODE_ENV': '"production"' }, outfile: 'output/playwright/editor-epoch.js' });
   }
   if (!selected.length || selected.includes('faculty-task-card-epoch') || selected.includes('faculty-task-batch') || selected.includes('faculty-task-control') || selected.includes('faculty-task-calendar')) {
     await build({ entryPoints: ['scripts/fixtures/faculty-task-card-epoch.tsx'], bundle: true, platform: 'browser', format: 'iife', define: { 'process.env.NODE_ENV': '"production"' }, outfile: 'output/playwright/task-card-epoch.js' });
