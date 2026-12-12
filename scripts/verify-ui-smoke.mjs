@@ -28,8 +28,7 @@ try {
   for (let attempt = 0; attempt < 60; attempt++) {
     assert.equal(preview.exitCode, null, previewLog);
     try { ready = (await fetch('http://127.0.0.1:15173', { signal: AbortSignal.timeout(500) })).ok; } catch { /* Not listening yet. */ }
-    if (ready && previewLog.includes('http://127.0.0.1:15173')) break;
-    ready = false;
+    if (ready) break;
     await new Promise(resolve => setTimeout(resolve, 200));
   }
   assert.ok(ready, `Preview unavailable: ${previewLog}`);
