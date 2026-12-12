@@ -1,6 +1,7 @@
 // playwright-cli run-code --filename scripts/verify-release-ui.js
 // Synthetic, intercepted API only. Native Telegram/keyboard acceptance remains manual.
 async page => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.route('https://telegram.org/js/telegram-web-app.js',route=>route.fulfill({body:'',contentType:'application/javascript'}));
   const state = {
     users: [{ id: 'a', username: 'synthetic_admin', realName: 'Синтетический администратор с очень длинным именем', role: 'admin', active: true, registered: true, competencies: ['Длинное название компетенции'], primaryCompetency: 'Длинное название компетенции' }],
