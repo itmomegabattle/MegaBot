@@ -28,7 +28,8 @@ async page => {
         await page.setViewportSize({ width, height: 900 });
         for (const dark of [false, true]) {
           await page.evaluate(dark => document.documentElement.classList.toggle('dark-theme', dark), dark);
-          if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1)) throw new Error('Onboarding overflow');
+          await page.waitForFunction(width => innerWidth === width && document.documentElement.scrollWidth <= width + 1, width, { timeout: 3_000 })
+            .catch(error => { throw new Error(`Onboarding overflow at ${width}px`, { cause: error }); });
           await page.screenshot({ path: `output/playwright/faculty-onboarding-${width}-${dark}.png` });
         }
       }

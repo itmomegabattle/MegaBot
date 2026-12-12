@@ -75,7 +75,8 @@ async page => {
   for (const theme of ['light', 'dark']) for (const width of [320, 375, 390, 430, 768, 1024]) {
     await page.setViewportSize({ width, height: 900 }); await page.evaluate(theme => document.documentElement.classList.toggle('dark-theme', theme === 'dark'), theme);
     if (width === 320) { await control.locator('input[aria-label="День месяца · МСК"]').fill('2026-10-28'); await control.getByRole('heading', { name: /28 октября 2026/ }).waitFor(); }
-    if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error('Calendar horizontal overflow');
+    await page.waitForFunction(width => innerWidth === width && document.documentElement.scrollWidth <= width, width, { timeout: 3_000 })
+      .catch(error => { throw new Error(`Calendar horizontal overflow at ${width}px`, { cause: error }); });
     await control.getByRole('region', { name: 'Календарь сроков' }).scrollIntoViewIfNeeded(); await page.screenshot({ path: 'output/playwright/mf08-calendar-' + theme + '-' + width + '.png' });
   }
   await control.getByRole('searchbox').fill('hold'); await page.waitForTimeout(350); await control.getByRole('searchbox').fill('current'); await page.waitForTimeout(350);

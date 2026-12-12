@@ -48,7 +48,8 @@ async page => {
   await preview().click(); await form.getByText('Будут назначены: 2').waitFor();
   for (const theme of ['light', 'dark']) for (const width of [320, 1024]) {
     await page.setViewportSize({ width, height: 900 }); await page.evaluate(theme => document.documentElement.classList.toggle('dark-theme', theme === 'dark'), theme);
-    if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error('Batch form horizontal overflow');
+    await page.waitForFunction(width => innerWidth === width && document.documentElement.scrollWidth <= width, width, { timeout: 3_000 })
+      .catch(error => { throw new Error(`Batch form horizontal overflow at ${width}px`, { cause: error }); });
     if (await form.locator('input[type="date"]').evaluate(input => parseFloat(getComputedStyle(input).fontSize) < 16)) throw new Error('Mobile input would zoom');
     await form.screenshot({ path: 'output/playwright/mf06-batch-form-' + theme + '-' + width + '.png' });
   }
@@ -82,7 +83,8 @@ async page => {
   hold = false; await retry().click(); await form.getByText('Поручение сохранено', { exact: true }).waitFor();
   for (const theme of ['light', 'dark']) for (const width of [320, 1024]) {
     await page.setViewportSize({ width, height: 900 }); await page.evaluate(theme => document.documentElement.classList.toggle('dark-theme', theme === 'dark'), theme);
-    if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error('Batch UI horizontal overflow');
+    await page.waitForFunction(width => innerWidth === width && document.documentElement.scrollWidth <= width, width, { timeout: 3_000 })
+      .catch(error => { throw new Error(`Batch UI horizontal overflow at ${width}px`, { cause: error }); });
     await form.screenshot({ path: 'output/playwright/mf06-batch-' + theme + '-' + width + '.png' });
   }
   await form.getByRole('button', { name: 'Новое поручение' }).click(); single = true;

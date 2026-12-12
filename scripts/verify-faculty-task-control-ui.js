@@ -75,7 +75,8 @@ async page => {
   await control.getByRole('button', { name: 'На проверке: 54' }).click(); await control.getByText('Найдено:', { exact: false }).first().waitFor();
   for (const theme of ['light', 'dark']) for (const width of [320, 1024]) {
     await page.setViewportSize({ width, height: 900 }); await page.evaluate(theme => document.documentElement.classList.toggle('dark-theme', theme === 'dark'), theme);
-    if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error('Control horizontal overflow');
+    await page.waitForFunction(width => innerWidth === width && document.documentElement.scrollWidth <= width, width, { timeout: 3_000 })
+      .catch(error => { throw new Error(`Control horizontal overflow at ${width}px`, { cause: error }); });
     await control.getByRole('searchbox').scrollIntoViewIfNeeded(); await page.screenshot({ path: 'output/playwright/mf07-control-' + theme + '-' + width + '.png' });
   }
   await control.getByRole('searchbox').fill('hold'); await page.waitForTimeout(350);

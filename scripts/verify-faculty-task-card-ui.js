@@ -78,7 +78,8 @@ async page => {
         return (values[0] + .05) / (values[1] + .05);
       });
       if (contrast < 4.5) throw new Error('Shared result notice contrast below 4.5:1');
-    if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1)) throw new Error('Card overflow');
+      await page.waitForFunction(width => innerWidth === width && document.documentElement.scrollWidth <= width + 1, width, { timeout: 3_000 })
+        .catch(error => { throw new Error(`Card overflow at ${width}px`, { cause: error }); });
       await page.screenshot({ path: `output/playwright/faculty-task-card-${width}-${dark ? 'dark' : 'light'}.png`, animations: 'disabled' });
     }
   }
