@@ -57,7 +57,12 @@ async page => {
   await page.getByRole('button', { name: 'Требуют действия: 53', exact: true }).waitFor();
   for (const width of [320, 1024]) for (const dark of [false, true]) {
     await page.setViewportSize({ width, height: 900 }); await page.evaluate(dark => document.documentElement.classList.toggle('dark-theme', dark), dark);
-    if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1)) throw new Error('List overflow');
+    try {
+      await page.waitForFunction(width => innerWidth === width && document.documentElement.scrollWidth <= width + 1, width, { timeout: 3_000 });
+    } catch (error) {
+      const dimensions = await page.evaluate(() => ({ viewport: innerWidth, content: document.documentElement.scrollWidth }));
+      throw new Error(`List overflow at ${width}px: ${JSON.stringify(dimensions)}`, { cause: error });
+    }
     await page.screenshot({ path: `output/playwright/faculty-list-${width}-${dark ? 'dark' : 'light'}.png`, animations: 'disabled' });
   }
   await page.evaluate(() => document.documentElement.classList.remove('dark-theme'));
